@@ -7,7 +7,7 @@ test -d /run/systemd/system || { echo "systemd kerak"; exit 1; }
 app=/opt/humobonusbot
 cfg=/etc/humobonusbot
 unit=/etc/systemd/system/humobonusbot.service
-rev=f197f5ca40b4c44ff3f6d6db7f243af4db921f65
+rev=63d9720ef66d888977239aac72078236abcab380
 if [[ -e $unit || -e $app || -e /var/lib/humobonusbot ]] || id humobonusbot &>/dev/null; then
   echo "Mavjud o‘rnatma topildi. O‘zgartirilmadi."; exit 1
 fi
@@ -31,12 +31,13 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-for f in bot.py requirements.txt check.py; do
+for f in bot.py requirements.txt check.py migration_test.py; do
   curl -fsS --retry 2 "https://raw.githubusercontent.com/RaximjonovAbdulvoris/HUMOBONUSBOT/$rev/$f" -o "$f"
 done
 python3 -m venv venv || { echo "python3-venv paketini o‘rnating"; exit 1; }
 venv/bin/python -m pip install -q -r requirements.txt
 venv/bin/python check.py
+venv/bin/python migration_test.py
 cat > preflight.py <<'PY'
 import os,sys
 from pathlib import Path
@@ -73,7 +74,11 @@ install -d -m 755 "$app"
 install -m 644 bot.py "$app/"
 mv venv "$app/"
 chmod -R a+rX "$app/venv"
-chgrp humobonusbot "$cfg" "$key"
+if [[ ! -e "$cfg/bonus.key" ]]; then
+  "$app/venv/bin/python" -c 'from cryptography.fernet import Fernet; open("/etc/humobonusbot/bonus.key","xb").write(Fernet.generate_key())'
+fi
+chgrp humobonusbot "$cfg" "$key" "$cfg/bonus.key"
+chmod 640 "$cfg/bonus.key"
 chmod 750 "$cfg"
 chmod 640 "$key"
 chmod 600 "$envfile"
@@ -87,7 +92,8 @@ User=humobonusbot
 WorkingDirectory=/opt/humobonusbot
 EnvironmentFile=/etc/humobonusbot/bot.env
 Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/humobonusbot/service-account.json
-Environment=DATA_DIR=/var/lib/humobonusbot
+Environment=DATA_DIR=/var/lib/humobonusbot/v2
+Environment=BONUS_KEY_FILE=/etc/humobonusbot/bonus.key
 StateDirectory=humobonusbot
 StateDirectoryMode=0700
 ExecStart=/opt/humobonusbot/venv/bin/python -B /opt/humobonusbot/bot.py
