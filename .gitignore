@@ -1,0 +1,9 @@
+.env*
+data/
+*.sqlite*
+*.json
+*.pem
+*.key
+.venv/
+__pycache__/
+*.tmp
