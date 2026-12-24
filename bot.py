@@ -1,3 +1,4 @@
+from html import escape
 import os, sqlite3, json, time, logging
 from datetime import datetime
 from pathlib import Path
@@ -54,14 +55,50 @@ def buttons(*pairs):
 def send(uid,text,keyboard=None):
     queue('sendMessage',chat_id=uid,text=text,**({'reply_markup':keyboard} if keyboard else {}))
 
-def menu(uid):
-    send(uid,'Bonus uchun ariza yuborishingiz mumkin.',buttons(('🎁 Bonus olish','bonus')))
+BONUS='🎁 Bonus olish'
+STATUS='📋 Arizalarim'
+CONTACT='📞 Bog‘lanish'
+BACK='⬅️ Orqaga'
+READ='📄 Ommaviy oferta'
+ACCEPT='✅ Oferta bilan tanishdim'
+STOP='❌ Rad etaman'
+CITIES=['📍 Toshkent','📍 Namangan']
+VEHICLES=['⛽ Benzin','⚡ Elektr']
 
-def offer(uid):
-    link=get('offer')
-    keyboard=buttons(('✅ Oferta bilan tanishdim','accept:'+str(get('version',1))),('❌ Rad etaman','stop'))
-    keyboard['inline_keyboard'].insert(0,[{'text':'📄 Ofertani o‘qish','url':link}])
-    send(uid,'Ommaviy oferta bilan tanishing. Arizangizni operatorlar tekshiradi. Tasdiqlangan ma’lumotlar Google Sheets jadvaliga yoziladi.',keyboard)
+def keyboard(*rows):
+    styles={BONUS:'success',ACCEPT:'success',STOP:'danger',**{x:'primary' for x in CITIES+VEHICLES}}
+    def key(label):
+        if isinstance(label,dict): return label
+        return {'text':label,**({'style':styles[label]} if label in styles else {})}
+    return {'keyboard':[[key(x) for x in row] for row in rows],
+            'resize_keyboard':True,'is_persistent':True,'input_field_placeholder':'Quyidagi tugmalardan tanlang'}
+
+HOME=keyboard([BONUS],[STATUS,CONTACT],[READ])
+def card(uid,title,body,kb=HOME):
+    queue('sendMessage',chat_id=uid,text=f'<b>{escape(title)}</b>\n\n{body}',
+          parse_mode='HTML',reply_markup=kb,link_preview_options={'is_disabled':True})
+
+def menu(uid):
+    card(uid,'WB HUMO BONUS  •  Asosiy menyu',
+         '🎁 <b>Bonus olish</b> — yangi ariza yuboring.\n'
+         '📋 <b>Arizalarim</b> — arizangiz holatini tekshiring.\n'
+         '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.')
+
+def offer(uid,preview=False):
+    link=escape(get('offer'),quote=True)
+    if not preview:
+        db.execute('UPDATE users SET state=? WHERE uid=?',('offer:'+str(get('version',1)),uid))
+    card(uid,'📄 Ommaviy oferta' if preview else '📄 3/3  •  Ommaviy oferta',
+         f'<a href="{link}">Oferta matnini ochish ↗</a>\n\n'
+         'Arizangizni operatorlar tekshiradi. Tasdiqlangan ariza ma’lumotlari Google Sheets jadvalida saqlanadi.'
+         +('' if preview else '\n\nO‘qib chiqqach, pastdagi tugmani bosing.'),
+         HOME if preview else keyboard([ACCEPT],[STOP]))
+
+def history(uid):
+    labels={'pending':'⏳ Ko‘rib chiqilmoqda','approved':'✅ Tasdiqlandi','rejected':'❌ Qabul qilinmadi'}
+    rows=db.execute('SELECT * FROM apps WHERE uid=? ORDER BY id DESC LIMIT 5',(uid,))
+    parts=[f"<b>#{a['id']:04} · {a['region'].title()} · {a['car']}</b>\n{a['created'][:16]}  •  {labels[a['status']]}" for a in rows]
+    card(uid,'📋 Oxirgi arizalarim','\n\n'.join(parts) or 'Hozircha arizangiz yo‘q. Boshlash uchun «🎁 Bonus olish»ni bosing.')
 
 def panel(uid,t):
     cmd,_,val=t.partition(' ')
@@ -114,13 +151,13 @@ def decide(q,uid,data):
           text=m['text']+'\n'+label+' • '+op+' • '+stamp,reply_markup={'inline_keyboard':[]})
     send(a['uid'],f"#{int(num):04} "+('🎉 Bonus arizangiz tasdiqlandi!' if ok else
          '❌ Arizangiz qabul qilinmadi. Batafsil ma’lumot uchun murojaat qilishingiz mumkin: '+get(a['region'])),
-         buttons(('🎁 Bonus olish','bonus')))
+         HOME)
 
 def apply(u,user,i,j):
     uid=u['uid']
     region=regions[i]
     if db.execute("SELECT 1 FROM apps WHERE region=? AND (uid=? OR phone=?) AND status='pending'",(region,uid,u['phone'])).fetchone():
-        return send(uid,'Bu hududdagi arizangiz hali ko‘rib chiqilmoqda.')
+        return send(uid,'Bu hududdagi arizangiz hali ko‘rib chiqilmoqda.',HOME)
     limit=get('limit','0')
     stamp=now()
     if limit!='0':
@@ -128,7 +165,7 @@ def apply(u,user,i,j):
         fmt={'day':'%Y%m%d','week':'%G%V','month':'%Y%m'}.get(limit)
         def period(s): return datetime.fromisoformat(s).strftime(fmt)
         if (any(period(s)==period(stamp) for s in times) if fmt else len(times)>=int(limit)):
-            return send(uid,'Bu hududda bonus limitiga yetdingiz.')
+            return send(uid,'Bu hududda bonus limitiga yetdingiz.',HOME)
     username=user.get('username','')
     n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer) VALUES(?,?,?,?,?,?,?,?,?)',
                  (uid,u['phone'],u['name'],username,region,cars[j],stamp,u['accepted'],u['offer'])).lastrowid
@@ -139,7 +176,7 @@ def apply(u,user,i,j):
 📄 Oferta bilan tanishgan • {u['accepted']}
 Telegram ID {uid} • @{username or '—'}
 📅 {stamp}""",buttons(('✅ Tasdiqlash',f'yes:{n}'),('❌ Rad etish',f'no:{n}')))
-    send(uid,f'✅ #{n:04} arizangiz qabul qilindi. Operator javobini kuting.')
+    card(uid,f'✅ Ariza yuborildi  •  #{n:04}',f'📍 {region.title()}  ·  {cars[j]}\n\n⏳ Operator javobini kuting. Natijani «📋 Arizalarim» orqali ham ko‘rishingiz mumkin.')
 
 def handle(update):
     q=update.get('callback_query',{})
@@ -165,30 +202,45 @@ def handle(update):
     if not u['phone']:
         c=m.get('contact',{})
         if c.get('user_id')!=uid:
-            return send(uid,'Assalomu alaykum! WB HUMO bonus botiga xush kelibsiz. O‘z telefon raqamingizni yuboring.',
-                        {'keyboard':[[{'text':'📱 Telefon raqamni yuborish','request_contact':True}]],'resize_keyboard':True})
+            return card(uid,'👋 WB HUMO BONUS','Assalomu alaykum!\n\n<b>1/3  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
+                        keyboard([{'text':'📱 Telefon raqamni yuborish','style':'success','request_contact':True}]))
         db.execute('UPDATE users SET phone=? WHERE uid=?',('+'+c['phone_number'].lstrip('+'),uid))
-        return send(uid,'Ism va familiyangizni kiriting.',{'remove_keyboard':True})
+        return card(uid,'👤 2/3  •  Ism va familiya','Ism va familiyangizni yozing.\nMasalan, <i>Ali Karimov</i>',{'remove_keyboard':True})
     if not u['name']:
         if not 3<=len(t)<=80 or len(t.split())<2 or not all(x.isalpha() or x in " -‘’'ʻ`" for x in t):
             return send(uid,'Ism va familiyangizni yozing. Masalan, Ali Karimov')
         db.execute('UPDATE users SET name=? WHERE uid=?',(t,uid))
         return offer(uid)
+    if not q:
+        actions={BONUS:'bonus',STOP:'stop',BACK:'bonus' if u['state'] in ('r0','r1') else 'menu'}
+        if u['state']=='offer:'+str(get('version',1)):
+            actions[ACCEPT]='accept:'+str(get('version',1))
+        if u['state']=='region' and t in CITIES:
+            data='r'+str(CITIES.index(t))
+        elif u['state'] in ('r0','r1') and t in VEHICLES:
+            data=u['state']+str(VEHICLES.index(t))
+        else:
+            data=actions.get(t,'')
     if data=='stop':
         db.execute('UPDATE users SET accepted=NULL,state=NULL WHERE uid=?',(uid,))
-        return send(uid,'Ariza yuborilmadi. Qaytish uchun /start')
+        return send(uid,'Ariza yuborilmadi. Qaytish uchun /start',{'remove_keyboard':True})
     if not u['accepted']:
         if data!='accept:'+str(get('version',1)): return offer(uid)
         db.execute("UPDATE users SET accepted=?,offer=?,state='menu' WHERE uid=?",(now(),get('offer'),uid))
         return menu(uid)
-    if get('paused'): return send(uid,'Arizalar qabuli vaqtincha to‘xtatilgan.')
+    if t in (STATUS,CONTACT,READ):
+        state('menu')
+        if t==STATUS: return history(uid)
+        if t==READ: return offer(uid,True)
+        return card(uid,'📞 HUMO Taxi bilan bog‘lanish','\n\n'.join(f"<b>📍 {r.title()}</b>\n{escape(get(r))}" for r in regions))
+    if get('paused') and data.startswith(('bonus','r')):
+        return send(uid,'Arizalar qabuli vaqtincha to‘xtatilgan.',HOME)
     if data=='bonus':
         state('region')
-        return send(uid,'📍 Hududingizni tanlang',buttons(('Toshkent','r0'),('Namangan','r1'),('⬅️ Orqaga','menu')))
+        return card(uid,'🎁 Bonus olish  •  1/2','📍 Qaysi hududda ishlaysiz?',keyboard(CITIES,[BACK]))
     if data in ('r0','r1') and u['state']=='region':
         state(data)
-        return send(uid,regions[int(data[1])]+' • Avtomobilingiz turini tanlang',
-                    buttons(('⛽ Benzin',data+'0'),('⚡ Elektr',data+'1'),('⬅️ Orqaga','bonus')))
+        return card(uid,'🚘 Bonus olish  •  2/2',f'📍 {regions[int(data[1])].title()}\n\nAvtomobilingiz turini tanlang.',keyboard(VEHICLES,[BACK]))
     if data in ('r00','r01','r10','r11') and u['state']==data[:2]:
         state('menu')
         return apply(u,user,int(data[1]),int(data[2]))
