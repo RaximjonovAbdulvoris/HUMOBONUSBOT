@@ -7,7 +7,7 @@ test -d /run/systemd/system || { echo "systemd kerak"; exit 1; }
 app=/opt/humobonusbot
 cfg=/etc/humobonusbot
 unit=/etc/systemd/system/humobonusbot.service
-rev=1f948c4e0dd99d3c59af7371c5f4fd0a75aeed8e
+rev=2643dec1608cdae90b40928103ecc4893abb4d45
 if [[ -e $unit || -e $app || -e /var/lib/humobonusbot ]] || id humobonusbot &>/dev/null; then
   echo "Mavjud o‘rnatma topildi. O‘zgartirilmadi."; exit 1
 fi
