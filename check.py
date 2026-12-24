@@ -54,4 +54,17 @@ with tempfile.TemporaryDirectory() as tmp:
     apply('0')
     assert b.db.execute('select count(*) from apps').fetchone()[0]==2
     b.backup()
+    b.telegram=Mock(return_value={'stickers':[{'emoji':'🎁','custom_emoji_id':'123'}]})
+    b.refresh_icons()
+    msg('/start')
+    raw=last()
+    styled=b.decorate(raw)
+    assert '<tg-emoji' in styled['text']
+    button=styled['reply_markup']['keyboard'][0][0]
+    assert button['icon_custom_emoji_id']=='123'
+    msg(button['text'])
+    assert 'hudud' in last()['text']
+    b.telegram=Mock(side_effect=[b.HTTPError('x',400,'bad',{},None),True])
+    b.deliver('sendMessage',raw)
+    assert b.telegram.call_count==2 and b.telegram.call_args.kwargs==raw
     print('OK')
