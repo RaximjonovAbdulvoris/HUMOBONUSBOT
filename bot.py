@@ -46,11 +46,72 @@ def telegram(method,**params):
     with urlopen(req,timeout=18) as response:
         return json.load(response)['result']
 
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+PACKS=('logowbtg','NewsEmoji','statuswb','ApplicationEmoji','FinanceEmoji','TONEmoji','IslomjonAnimeEmoji')
+icons={}
+cooldown=0
+
+def refresh_icons():
+    def fetch(name):
+        try:
+            return telegram('getStickerSet',name=name)['stickers']
+        except Exception:
+            logging.warning('Emoji pack unavailable: %s',name)
+            return []
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        packs=list(pool.map(fetch,PACKS))
+    for name,stickers in zip(PACKS,packs):
+        for item in stickers:
+            key=item.get('emoji','').replace('\ufe0f','')
+            ident=item.get('custom_emoji_id','')
+            if not key or not ident.isdecimal(): continue
+            if name=='logowbtg':
+                icons.setdefault('🚕',ident)
+                if key=='🚕': icons['🚕']=ident
+            else:
+                icons.setdefault(key,ident)
+    for symbol,aliases in {'🎁':'🎉💰','✅':'✔☑','🚘':'🚗','📋':'📝','📱':'📞','📄':'📃','⏳':'🕐','❌':'✖','📞':'☎'}.items():
+        for alt in aliases:
+            if alt in icons: icons.setdefault(symbol,icons[alt])
+    logging.info('Custom emoji loaded: %d',len(icons))
+
+def decorate(payload):
+    out=json.loads(json.dumps(payload))
+    markup=out.get('reply_markup',{})
+    for row in markup.get('keyboard',[]) + markup.get('inline_keyboard',[]):
+        for btn in row:
+            prefix,_,label=btn['text'].partition(' ')
+            ident=icons.get(prefix.replace('\ufe0f',''))
+            if ident and label:
+                btn.update(icon_custom_emoji_id=ident,text=label)
+    if out.get('parse_mode')=='HTML':
+        def wrap(match):
+            glyph=match[0]
+            ident=icons.get(glyph.replace('\ufe0f',''))
+            return f'<tg-emoji emoji-id="{ident}">{glyph}</tg-emoji>' if ident else glyph
+        out['text']=re.sub(r'🚕|🎁|📋|📞|📄|📍|⛽|⚡|✅|❌|👤|📱|🚘|⏳|🎉|👋|📅|💬|🆔',wrap,out['text'])
+    return out
+
+def deliver(method,payload):
+    global cooldown
+    if icons and time.time()>=cooldown and 'text' in payload:
+        styled=decorate(payload)
+        if styled!=payload:
+            try:
+                return telegram(method,**styled)
+            except HTTPError as err:
+                if err.code!=400: raise
+                cooldown=time.time()+300
+                logging.warning('Custom emoji rejected; retrying standard controls')
+    return telegram(method,**payload)
+
 def queue(method,**data):
     db.execute('INSERT INTO jobs(method,payload) VALUES(?,?)',(method,json.dumps(data)))
 
 def buttons(*pairs):
-    return {'inline_keyboard':[[{'text':t,'callback_data':c}] for t,c in pairs]}
+    return {'inline_keyboard':[[{'text':t,'callback_data':c,**({'style':'success' if c.startswith('yes:') else 'danger'} if c.startswith(('yes:','no:')) else {})}] for t,c in pairs]}
 
 def send(uid,text,keyboard=None):
     queue('sendMessage',chat_id=uid,text=text,**({'reply_markup':keyboard} if keyboard else {}))
@@ -79,8 +140,8 @@ def card(uid,title,body,kb=HOME):
           parse_mode='HTML',reply_markup=kb,link_preview_options={'is_disabled':True})
 
 def menu(uid):
-    card(uid,'WB HUMO BONUS  •  Asosiy menyu',
-         '🎁 <b>Bonus olish</b> — yangi ariza yuboring.\n'
+    card(uid,'🚕 WB HUMO BONUS',
+         '🎁 <b>Bonusga ariza yuboring</b>\nHudud va avtomobil turini tanlash kifoya.\n\n'
          '📋 <b>Arizalarim</b> — arizangiz holatini tekshiring.\n'
          '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.')
 
@@ -148,10 +209,11 @@ def decide(q,uid,data):
     ok=status=='approved'
     label='✅ Tasdiqlandi' if ok else '❌ Rad etildi'
     queue('editMessageText',chat_id=group,message_id=m['message_id'],
-          text=m['text']+'\n'+label+' • '+op+' • '+stamp,reply_markup={'inline_keyboard':[]})
-    send(a['uid'],f"#{int(num):04} "+('🎉 Bonus arizangiz tasdiqlandi!' if ok else
-         '❌ Arizangiz qabul qilinmadi. Batafsil ma’lumot uchun murojaat qilishingiz mumkin: '+get(a['region'])),
-         HOME)
+          text=escape(m['text'].removesuffix('⏳ Ko‘rib chiqilmoqda'))+'\n<b>'+label+'</b> • '+escape(op)+' • '+stamp,parse_mode='HTML',reply_markup={'inline_keyboard':[]})
+    card(a['uid'],'🎉 Arizangiz tasdiqlandi!' if ok else '❌ Arizangiz qabul qilinmadi',
+         f"<b>#{int(num):04}  ·  {a['region'].title()}</b>  ·  {a['car']}\n\n"+
+         ('HUMO Taxi bilan hamkorligingiz uchun rahmat!' if ok else
+          'Batafsil ma’lumot uchun bog‘laning.\n📞 <b>'+escape(get(a['region']))+'</b>'))
 
 def apply(u,user,i,j):
     uid=u['uid']
@@ -169,13 +231,14 @@ def apply(u,user,i,j):
     username=user.get('username','')
     n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer) VALUES(?,?,?,?,?,?,?,?,?)',
                  (uid,u['phone'],u['name'],username,region,cars[j],stamp,u['accepted'],u['offer'])).lastrowid
-    send(group,f"""🎁 BONUS ARIZASI #{n:04} • {region}
+    card(group,f'🎁 #{n:04}  ·  {region}',f"""<b>Haydovchi</b>
 👤 {u['name']}
-📞 {u['phone']}
+📞 <code>{escape(u['phone'])}</code>
+
 🚘 {cars[j]}
 📄 Oferta bilan tanishgan • {u['accepted']}
-Telegram ID {uid} • @{username or '—'}
-📅 {stamp}""",buttons(('✅ Tasdiqlash',f'yes:{n}'),('❌ Rad etish',f'no:{n}')))
+🆔 <code>{uid}</code>  ·  @{escape(username or '—')}
+📅 {stamp}\n\n⏳ <b>Ko‘rib chiqilmoqda</b>""",buttons(('✅ Tasdiqlash',f'yes:{n}'),('❌ Rad etish',f'no:{n}')))
     card(uid,f'✅ Ariza yuborildi  •  #{n:04}',f'📍 {region.title()}  ·  {cars[j]}\n\n⏳ Operator javobini kuting. Natijani «📋 Arizalarim» orqali ham ko‘rishingiz mumkin.')
 
 def handle(update):
@@ -189,7 +252,18 @@ def handle(update):
     if data.startswith(('yes:','no:')): return decide(q,uid,data)
     if m['chat']['type']!='private': return
     t='' if q else m.get('text','').strip()
+    for label in [BONUS,STATUS,CONTACT,BACK,READ,ACCEPT,STOP,*CITIES,*VEHICLES]:
+        if t==label.partition(' ')[2]: t=label
     if uid==admin:
+        if t=='/sticker':
+            sticker=m.get('reply_to_message',{}).get('sticker',{})
+            if sticker.get('type')=='regular':
+                put('welcome_sticker',sticker['file_id'])
+                return send(uid,'✅ /start uchun stiker saqlandi.')
+            return send(uid,'Stiker yuboring va unga javoban /sticker yozing.')
+        if t=='/nosticker':
+            put('welcome_sticker','')
+            return send(uid,'Stiker o‘chirildi.')
         if t.startswith('/') and t!='/start': return panel(uid,t)
         if data=='broadcast' and get('draft'):
             for row in db.execute('SELECT uid FROM users WHERE accepted IS NOT NULL'):
@@ -199,10 +273,12 @@ def handle(update):
     db.execute("INSERT OR IGNORE INTO users(uid,state) VALUES(?,'phone')",(uid,))
     u=db.execute('SELECT * FROM users WHERE uid=?',(uid,)).fetchone()
     def state(s): db.execute('UPDATE users SET state=? WHERE uid=?',(s,uid))
+    if t=='/start' and get('welcome_sticker'):
+        queue('sendSticker',chat_id=uid,sticker=get('welcome_sticker'))
     if not u['phone']:
         c=m.get('contact',{})
         if c.get('user_id')!=uid:
-            return card(uid,'👋 WB HUMO BONUS','Assalomu alaykum!\n\n<b>1/3  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
+            return card(uid,'🚕 WB HUMO BONUS','👋 Assalomu alaykum!\n\n<b>📱 1/3  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
                         keyboard([{'text':'📱 Telefon raqamni yuborish','style':'success','request_contact':True}]))
         db.execute('UPDATE users SET phone=? WHERE uid=?',('+'+c['phone_number'].lstrip('+'),uid))
         return card(uid,'👤 2/3  •  Ism va familiya','Ism va familiyangizni yozing.\nMasalan, <i>Ali Karimov</i>',{'remove_keyboard':True})
@@ -264,7 +340,7 @@ def sync(a):
 def flush():
     for job in db.execute("SELECT * FROM jobs WHERE retry<=? ORDER BY method!='answerCallbackQuery',id LIMIT 12",(time.time(),)).fetchall():
         try:
-            telegram(job['method'],**json.loads(job['payload']))
+            deliver(job['method'],json.loads(job['payload']))
         except Exception as e:
             logging.warning('Telegram job %s: %s',job['id'],type(e).__name__)
             if not isinstance(e,HTTPError) or e.code not in (400,403) or json.loads(job['payload']).get('chat_id')==group and job['method']=='sendMessage':
@@ -288,6 +364,7 @@ def run():
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if telegram('getMe')['username'].lower()!='wbhumobonus_bot':
         raise RuntimeError('Unexpected Telegram bot')
+    refresh_icons()
     retry=0
     while True:
         try:
