@@ -15,8 +15,19 @@ regions = ['TOSHKENT','NAMANGAN']
 cars = ['Benzin','Elektr']
 root = Path(os.getenv('DATA_DIR','data'))
 root.mkdir(exist_ok=True, parents=True)
-db = sqlite3.connect(root/'bonus.sqlite')
-db.row_factory = sqlite3.Row
+import re, hashlib, hmac, secrets, fcntl, tempfile, shutil
+from cryptography.fernet import Fernet
+from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict, deque
+
+lock=open(root/'poll.lock','a')
+fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+keypath=Path(os.getenv('BONUS_KEY_FILE',str(root/'bonus.key')))
+db=sqlite3.connect(root/'bonus.sqlite')
+db.row_factory=sqlite3.Row
+db.execute('PRAGMA secure_delete=ON')
+db.execute('PRAGMA busy_timeout=5000')
+
 db.executescript("""
 CREATE TABLE IF NOT EXISTS settings(k PRIMARY KEY,v);
 CREATE TABLE IF NOT EXISTS users(uid PRIMARY KEY,phone,name,offer,accepted,state);
@@ -35,6 +46,160 @@ def get(k,default=''):
     row=db.execute('SELECT v FROM settings WHERE k=?',(k,)).fetchone()
     return row[0] if row else default
 
+
+def columns(table):
+    return {r[1] for r in db.execute('pragma table_info('+table+')')}
+
+legacy='tag' not in columns('apps')
+if legacy and not keypath.exists():
+    with keypath.open('xb') as f:
+        f.write(Fernet.generate_key())
+        f.flush()
+        os.fsync(f.fileno())
+secret=keypath.read_bytes().strip()
+cipher=Fernet(secret)
+
+def enc(v):
+    return cipher.encrypt(str(v).encode()) if v is not None else None
+
+def dec(v):
+    return cipher.decrypt(v).decode() if isinstance(v,bytes) else v
+
+def phone_tag(v):
+    return hmac.new(secret,('phone:'+v).encode(),hashlib.sha256).hexdigest() if v else None
+
+def record(row):
+    return {k:dec(row[k]) for k in row.keys()}
+
+def app(n):
+    r=db.execute('select * from apps where id=?',(n,)).fetchone()
+    return record(r) if r else None
+
+with db:
+    db.execute('BEGIN IMMEDIATE')
+    db.execute('CREATE TABLE IF NOT EXISTS audit(ts,actor,action,detail)')
+    if legacy:
+        for definition in ('tag','msg','remind DEFAULT 0','paid','revision DEFAULT 0','due DEFAULT 0','version DEFAULT 0'):
+            db.execute('ALTER TABLE apps ADD COLUMN '+definition)
+        for definition in ('priority DEFAULT 2','aid','attempt DEFAULT 0'):
+            db.execute('ALTER TABLE jobs ADD COLUMN '+definition)
+        db.execute("update apps set synced=1 where status!='approved'")
+        for tab,index in [('users','uid'),('apps','id')]:
+            for row in db.execute('select * from '+tab):
+                vals=[enc(row[k]) for k in ('name','phone')]
+                extra=''
+                if tab=='apps':
+                    extra=',tag=?,username=?'
+                    vals.extend([phone_tag(row['phone']),enc(row['username'])])
+                db.execute(f'update {tab} set name=?,phone=?{extra} where {index}=?',vals+[row[index]])
+        for row in db.execute('select * from jobs'):
+            obj=json.loads(row['payload'])
+            m=re.search(r'#(\d+)',obj.get('text',''))
+            target=obj.get('chat_id')
+            aid=int(m[1]) if m and target==group and row['method']=='sendMessage' else None
+            if m and target!=group and 'Ariza yuborildi' in obj.get('text',''):
+                obj['text']='Ariza saqlandi. Holatini «📋 Arizalarim» orqali tekshiring.'
+            db.execute('update jobs set payload=?,aid=?,priority=? where id=?',(enc(json.dumps(obj)),aid,1 if aid else 2,row['id']))
+        for row in db.execute('select * from users where accepted is not null'):
+            db.execute('insert into audit values(?,?,?,?)',(row['accepted'],row['uid'],'legacy_offer',enc(row['offer'])))
+        db.execute("insert or replace into settings values('keycheck',?)",(enc('ok'),))
+        db.execute("update settings set v='' where k='draft'")
+        db.execute("insert or replace into settings values('vacuum',1)")
+    if dec(get('keycheck'))!='ok': raise RuntimeError('Key mismatch')
+    db.execute('CREATE INDEX IF NOT EXISTS ix_check ON apps(region,status,synced,due)')
+    db.execute('CREATE INDEX IF NOT EXISTS ix_due ON apps(synced,due)')
+    db.execute('CREATE INDEX IF NOT EXISTS ix_tag ON apps(region,tag)')
+    db.execute('CREATE INDEX IF NOT EXISTS ix_uid ON apps(uid,id)')
+    db.execute('CREATE INDEX IF NOT EXISTS ix_jobs ON jobs(priority,id)')
+if get('vacuum'):
+    db.execute('VACUUM')
+    with db: put('vacuum',0)
+
+def log(actor,action,detail=''):
+    db.execute('insert into audit values(?,?,?,?)',(now(),actor,action,enc(detail)))
+
+def alert(key,text):
+    if float(get('alert:'+key,0))<time.time():
+        put('alert:'+key,time.time()+900)
+        queue('sendMessage',priority=1,chat_id=admin,text='⚠️ '+text)
+
+def admin_keys():
+    rows=[[('📊 Statistika','stats'),('👥 Operatorlar','ops')],
+          [('📋 Arizalar','history'),('🔍 Qidiruv','find')],
+          [('🎁 Limit','limits'),('📢 Reklama','news')],
+          [('📄 Oferta','offer'),('📞 Aloqa','contacts')],
+          [('💾 Zaxira','backup'),('🧾 Tarix','audit')],
+          [('🟢 Qabulni yoqish','resume') if get('paused') else ('🔴 Qabulni to‘xtatish','pause')]]
+    return {'inline_keyboard':[[{'text':t,'callback_data':'adm:'+c} for t,c in row] for row in rows]}
+
+def details(n):
+    a=app(n)
+    if not a: return send(admin,'Ariza topilmadi.')
+    keys=[]
+    if a['status']=='approved' and not a['paid']:
+        keys.append(('💳 To‘langan deb belgilash','paid'))
+    if a['status'] in ('approved','rejected') and not a['paid']:
+        keys.append(('↩️ Qayta tekshirish','reopen'))
+    if a['status']=='pending':
+        keys.append(('📨 Guruhga qayta yuborish','resend'))
+    send(admin,f"#{n:04} · {a['region']} · {a['car']}\n{a['name']} · {a['phone']}\n{a['status']} · {a['operator'] or '—'}\nTo‘langan vaqt: {a['paid'] or '—'}",
+         buttons(*[(t,f"ask:{k}:{n}:{a['version']}") for t,k in keys]) if keys else None)
+
+def review(a):
+    n=a['id']
+    suffix=f":{a['revision']}" if a['revision'] else ''
+    card(group,f"🎁 #{n:04} · {a['region']}",f"""<b>Haydovchi</b>
+👤 {escape(a['name'])}
+📞 <code>{escape(a['phone'])}</code>
+🚘 {a['car']}
+📄 Oferta bilan tanishgan · {a['accepted']}
+🆔 <code>{a['uid']}</code> · @{escape(a['username'] or '—')}
+📅 {a['created']}
+
+⏳ <b>Ko‘rib chiqilmoqda</b>""",buttons(('✅ Tasdiqlash',f'yes:{n}'+suffix),('❌ Rad etish',f'no:{n}'+suffix)))
+    db.execute('update jobs set priority=1,aid=? where id=last_insert_rowid()',(n,))
+
+def admin_action(data):
+    if data.startswith('adm:'):
+        if re.fullmatch(r'adm:(stats|ops|history|find( #\d+)?|limits|news|offer|contacts|backup|audit|resume|pause|limit (0|1|2|day|week|month))',data):
+            return panel(admin,'/'+data[4:])
+        return
+    if data.startswith('post:'):
+        if data[5:]!=get('draft_id') or not get('draft'): return send(admin,'Bu xabar eskirgan.')
+        body=dec(get('draft'))
+        for row in db.execute('select uid from users where accepted is not null'):
+            queue('sendMessage',priority=5,chat_id=row[0],text=body)
+        put('draft','')
+        log(admin,'broadcast',body)
+        return send(admin,'Reklama navbatga qo‘shildi.')
+    match=re.fullmatch(r'(ask|do):(paid|reopen|resend):(\d+):(\d+)',data)
+    if not match: return
+    stage,op,num,v=match.groups()
+    n=int(num)
+    a=app(n)
+    if not a or a['version']!=int(v): return send(admin,'Ariza o‘zgargan. Qayta oching.')
+    if stage=='ask':
+        title={'paid':'To‘lov amalga oshirilganini qayd etish','reopen':'Qarorni bekor qilish va qayta tekshirish','resend':'Qayta yuborish'}[op]
+        return send(admin,f'#{n:04} · {title}?',buttons(('Tasdiqlash',data.replace('ask:','do:'))))
+    if op=='paid' and a['status']=='approved' and not a['paid']:
+        db.execute('update apps set paid=?,version=version+1 where id=?',(now(),n))
+        send(a['uid'],f'✅ #{n:04} bo‘yicha operator to‘lovni qayd etdi.',HOME)
+    elif op=='reopen' and a['status'] in ('approved','rejected') and not a['paid']:
+        if busy(a['uid'],a['phone'],a['region']) or limited(a['uid'],a['phone'],a['region'],n):
+            return send(admin,'Boshqa ariza yoki limit sabab qayta ochilmadi.')
+        db.execute("""update apps set status='pending',msg=NULL,operator=NULL,decided=NULL,revision=revision+1,
+            version=version+1,synced=?,due=0,remind=0 where id=?""",(0 if a['status']=='approved' else 1,n))
+        send(a['uid'],f'#{n:04} bo‘yicha oldingi qaror bekor qilindi. Ariza qayta tekshiriladi.',HOME)
+        review(app(n))
+    elif op=='resend' and a['status']=='pending':
+        db.execute('delete from jobs where aid=?',(n,))
+        db.execute('update apps set version=version+1 where id=?',(n,))
+        review(a)
+    else: return
+    log(admin,op,json.dumps(a))
+    details(n)
+
+
 for key,value in dict(TOSHKENT='+998 78 113 80 81',NAMANGAN='+998 33 113 80 85',
                       offer='https://telegra.ph/Omaviy-oferta-HUMO-taxi-komitentlar-uchun-12-24').items():
     if not get(key): put(key,value)
@@ -46,12 +211,10 @@ def telegram(method,**params):
     with urlopen(req,timeout=18) as response:
         return json.load(response)['result']
 
-import re
-from concurrent.futures import ThreadPoolExecutor
 
 PACKS=('logowbtg','NewsEmoji','statuswb','ApplicationEmoji','FinanceEmoji','TONEmoji','IslomjonAnimeEmoji')
-icons={}
-cooldown=0
+icons=json.loads(get('icon_cache','{}'))
+cooldown={}
 
 def refresh_icons():
     def fetch(name):
@@ -60,6 +223,7 @@ def refresh_icons():
         except Exception:
             logging.warning('Emoji pack unavailable: %s',name)
             return []
+    fresh={}
     with ThreadPoolExecutor(max_workers=7) as pool:
         packs=list(pool.map(fetch,PACKS))
     for name,stickers in zip(PACKS,packs):
@@ -68,13 +232,14 @@ def refresh_icons():
             ident=item.get('custom_emoji_id','')
             if not key or not ident.isdecimal(): continue
             if name=='logowbtg':
-                icons.setdefault('🚕',ident)
-                if key=='🚕': icons['🚕']=ident
+                fresh.setdefault('🚕',ident)
+                if key=='🚕': fresh['🚕']=ident
             else:
-                icons.setdefault(key,ident)
+                fresh.setdefault(key,ident)
     for symbol,aliases in {'🎁':'🎉💰','✅':'✔☑','🚘':'🚗','📋':'📝','📱':'📞','📄':'📃','⏳':'🕐','❌':'✖','📞':'☎'}.items():
         for alt in aliases:
-            if alt in icons: icons.setdefault(symbol,icons[alt])
+            if alt in fresh: fresh.setdefault(symbol,fresh[alt])
+    icons.update(fresh)
     logging.info('Custom emoji loaded: %d',len(icons))
 
 def decorate(payload):
@@ -96,19 +261,20 @@ def decorate(payload):
 
 def deliver(method,payload):
     global cooldown
-    if icons and time.time()>=cooldown and 'text' in payload:
+    scope=payload.get('chat_id')
+    if icons and time.time()>=cooldown.get(scope,0) and 'text' in payload:
         styled=decorate(payload)
         if styled!=payload:
             try:
                 return telegram(method,**styled)
             except HTTPError as err:
                 if err.code!=400: raise
-                cooldown=time.time()+300
+                cooldown[scope]=time.time()+300
                 logging.warning('Custom emoji rejected; retrying standard controls')
     return telegram(method,**payload)
 
-def queue(method,**data):
-    db.execute('INSERT INTO jobs(method,payload) VALUES(?,?)',(method,json.dumps(data)))
+def queue(method,priority=2,**data):
+    db.execute('INSERT INTO jobs(method,payload,priority) VALUES(?,?,?)',(method,enc(json.dumps(data)),0 if method=="answerCallbackQuery" else priority))
 
 def buttons(*pairs):
     return {'inline_keyboard':[[{'text':t,'callback_data':c,**({'style':'success' if c.startswith('yes:') else 'danger'} if c.startswith(('yes:','no:')) else {})}] for t,c in pairs]}
@@ -127,7 +293,7 @@ CITIES=['📍 Toshkent','📍 Namangan']
 VEHICLES=['⛽ Benzin','⚡ Elektr']
 
 def keyboard(*rows):
-    styles={BONUS:'success',ACCEPT:'success',STOP:'danger',**{x:'primary' for x in CITIES+VEHICLES}}
+    styles={'✅ Arizani yuborish':'success','❌ Bekor qilish':'danger',BONUS:'success',ACCEPT:'success',STOP:'danger',**{x:'primary' for x in CITIES+VEHICLES}}
     def key(label):
         if isinstance(label,dict): return label
         return {'text':label,**({'style':styles[label]} if label in styles else {})}
@@ -143,7 +309,7 @@ def menu(uid):
     card(uid,'🚕 WB HUMO BONUS',
          '🎁 <b>Bonusga ariza yuboring</b>\nHudud va avtomobil turini tanlash kifoya.\n\n'
          '📋 <b>Arizalarim</b> — arizangiz holatini tekshiring.\n'
-         '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.')
+         '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.\n✏️ Ismni tuzatish — /edit')
 
 def offer(uid,preview=False):
     link=escape(get('offer'),quote=True)
@@ -156,20 +322,44 @@ def offer(uid,preview=False):
          HOME if preview else keyboard([ACCEPT],[STOP]))
 
 def history(uid):
-    labels={'pending':'⏳ Ko‘rib chiqilmoqda','approved':'✅ Tasdiqlandi','rejected':'❌ Qabul qilinmadi'}
+    labels={'cancelled':'Bekor qilindi','pending':'⏳ Ko‘rib chiqilmoqda','approved':'✅ Tasdiqlandi','rejected':'❌ Qabul qilinmadi'}
     rows=db.execute('SELECT * FROM apps WHERE uid=? ORDER BY id DESC LIMIT 5',(uid,))
-    parts=[f"<b>#{a['id']:04} · {a['region'].title()} · {a['car']}</b>\n{a['created'][:16]}  •  {labels[a['status']]}" for a in rows]
+    parts=[f"<b>#{a['id']:04} · {a['region'].title()} · {a['car']}</b>\n{a['created'][:16]}  •  {'💳 To‘lov qayd etildi' if a['paid'] else labels[a['status']]}" for a in rows]
     card(uid,'📋 Oxirgi arizalarim','\n\n'.join(parts) or 'Hozircha arizangiz yo‘q. Boshlash uchun «🎁 Bonus olish»ni bosing.')
+
+    pending=db.execute("select id from apps where uid=? and status='pending'",(uid,)).fetchall()
+    if pending: send(uid,'Kutilayotgan arizalar',buttons(*[(f"Bekor qilish #{r[0]:04}",f"cancel:{r[0]}") for r in pending]))
 
 def panel(uid,t):
     cmd,_,val=t.partition(' ')
+    log(uid,cmd,val)
+    if cmd=='/backup':
+        put('backup_requested',1)
+        return send(uid,'Zaxira navbatga qo‘shildi.')
+    if cmd=='/audit':
+        return send(uid,'Oxirgi amallar\n'+'\n'.join(f'{r[0]} · {r[1]} · {r[2]}' for r in db.execute('select * from audit order by rowid desc limit 20')))
+    if cmd=='/ops':
+        rows=db.execute("select operator,status,count(*) from apps where operator is not null group by operator,status order by count(*) desc limit 40")
+        return send(uid,'/add ID · /remove ID\nOperatorlar va qarorlar\n'+'\n'.join(' · '.join(map(str,r)) for r in rows))
+    if cmd=='/limits':
+        return send(uid,'Har bir hudud uchun limit',buttons(*[(title,'adm:limit '+key) for title,key in zip(['Cheklanmagan','Bir','Ikki','Kunlik','Haftalik','Oylik'],['0','1','2','day','week','month'])]))
+    if cmd in ('/contacts','/offer','/news') and not val:
+        return send(uid,{'/contacts':'/toshkent +998XXXXXXXXX\n/namangan +998XXXXXXXXX','/offer':'/offer https://...','/news':'/news Xabar matni'}[cmd])
+    if cmd=='/find':
+        value=re.sub(r'[\s()+-]','',val)
+        if not re.fullmatch(r'#?[0-9]{1,15}',value):
+            return send(uid,'/find #0001 yoki /find +998XXXXXXXXX')
+        if value.startswith('#') or len(value)<9: return details(int(value.lstrip('#')))
+        tag=phone_tag('+'+('998' if len(value)==9 else '')+value)
+        ids=[r[0] for r in db.execute('select id from apps where tag=? order by id desc limit 15',(tag,))]
+        return send(uid,'Arizani tanlang' if ids else 'Topilmadi',buttons(*[(f'#{n:04}',f'adm:find #{n}') for n in ids]) if ids else None)
     if cmd=='/stats':
-        rows=db.execute('SELECT region,status,count(*) FROM apps GROUP BY region,status')
-        return send(uid,'Arizalar\n'+'\n'.join(' • '.join(map(str,r)) for r in rows))
+        rows=db.execute('SELECT region,status,count(*),count(paid) FROM apps GROUP BY region,status')
+        return send(uid,'Hudud · holat · jami · to‘langan\n'+'\n'.join(' • '.join(map(str,r)) for r in rows))
     if cmd=='/history':
         rows=db.execute('SELECT id,region,car,status FROM apps ORDER BY id DESC LIMIT 20')
-        return send(uid,'Oxirgi 20 ariza\n'+'\n'.join(' • '.join(map(str,r)) for r in rows))
-    if cmd in ('/add','/remove') and val.isdecimal():
+        return send(uid,'Batafsil ko‘rish: /find #0001\nOxirgi 20 ariza\n'+'\n'.join(' • '.join(map(str,r)) for r in rows))
+    if cmd in ('/add','/remove') and val.isdecimal() and len(val)<=18:
         put('op'+str(int(val)),int(cmd=='/add'))
     elif cmd=='/limit' and val in ('0','1','2','day','week','month'): put('limit',val)
     elif cmd in ('/pause','/resume'): put('paused',cmd=='/pause')
@@ -180,8 +370,9 @@ def panel(uid,t):
     elif cmd in ('/toshkent','/namangan') and val.removeprefix('+').isdigit() and len(val.removeprefix('+'))==12:
         put(cmd[1:].upper(),val)
     elif cmd=='/news' and val:
-        put('draft',val)
-        return send(uid,val,buttons(('Hammaga yuborish','broadcast')))
+        put('draft',enc(val))
+        put('draft_id',secrets.token_hex(6))
+        return send(uid,val,buttons(('Hammaga yuborish','post:'+get('draft_id'))))
     elif cmd!='/admin':
         return send(uid,'Buyruqni tekshiring. /admin')
     ops=[r[0][2:] for r in db.execute("SELECT k FROM settings WHERE k LIKE 'op%' AND v=1")]
@@ -194,18 +385,22 @@ Operatorlar: {', '.join(ops) or 'faqat admin'}
 /offer https://...
 /toshkent +998XXXXXXXXX
 /namangan +998XXXXXXXXX
-/news xabar""")
+/news xabar""",admin_keys())
 
 def decide(q,uid,data):
     m=q['message']
     if m['chat']['id']!=group or not (uid==admin or get('op'+str(uid))): return
-    action,num=data.split(':')
+    action,num,*rev=data.split(':')
+    current=app(num)
+    if not current or (rev or ['0'])!=[str(current['revision'])]: return
     status='approved' if action=='yes' else 'rejected'
     op=str(uid)+' @'+q['from'].get('username','—')
     stamp=now()
-    if not db.execute("UPDATE apps SET status=?,operator=?,decided=? WHERE id=? AND status='pending'",
-                      (status,op,stamp,num)).rowcount: return
+    if not db.execute("UPDATE apps SET status=?,operator=?,decided=?,version=version+1,synced=CASE WHEN ?='approved' THEN 0 ELSE synced END,due=0 WHERE id=? AND status='pending'",
+                      (status,op,stamp,status,num)).rowcount: return
     a=db.execute('SELECT * FROM apps WHERE id=?',(num,)).fetchone()
+    log(uid,status,num)
+    db.execute('delete from jobs where aid=?',(int(num),))
     ok=status=='approved'
     label='✅ Tasdiqlandi' if ok else '❌ Rad etildi'
     queue('editMessageText',chat_id=group,message_id=m['message_id'],
@@ -215,31 +410,55 @@ def decide(q,uid,data):
          ('HUMO Taxi bilan hamkorligingiz uchun rahmat!' if ok else
           'Batafsil ma’lumot uchun bog‘laning.\n📞 <b>'+escape(get(a['region']))+'</b>'))
 
+def busy(uid,phone,region):
+    return db.execute("SELECT 1 FROM apps WHERE region=? AND (uid=? OR tag=?) AND status='pending'",(region,uid,phone_tag(phone))).fetchone()
+
+def limited(uid,phone,region,exclude=0):
+    limit=get('limit','0')
+    if limit=='0': return False
+    fmt={'day':'%Y%m%d','week':'%G%V','month':'%Y%m'}.get(limit)
+    times=[r[0] for r in db.execute("SELECT decided FROM apps WHERE region=? AND (uid=? OR tag=?) AND status='approved' AND id!=?",(region,uid,phone_tag(phone),exclude))]
+    if not fmt: return len(times)>=int(limit)
+    return any(datetime.fromisoformat(s).strftime(fmt)==datetime.fromisoformat(now()).strftime(fmt) for s in times)
+
 def apply(u,user,i,j):
     uid=u['uid']
     region=regions[i]
-    if db.execute("SELECT 1 FROM apps WHERE region=? AND (uid=? OR phone=?) AND status='pending'",(region,uid,u['phone'])).fetchone():
-        return send(uid,'Bu hududdagi arizangiz hali ko‘rib chiqilmoqda.',HOME)
-    limit=get('limit','0')
-    stamp=now()
-    if limit!='0':
-        times=[r[0] for r in db.execute("SELECT decided FROM apps WHERE region=? AND (uid=? OR phone=?) AND status='approved'",(region,uid,u['phone']))]
-        fmt={'day':'%Y%m%d','week':'%G%V','month':'%Y%m'}.get(limit)
-        def period(s): return datetime.fromisoformat(s).strftime(fmt)
-        if (any(period(s)==period(stamp) for s in times) if fmt else len(times)>=int(limit)):
-            return send(uid,'Bu hududda bonus limitiga yetdingiz.',HOME)
-    username=user.get('username','')
-    n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer) VALUES(?,?,?,?,?,?,?,?,?)',
-                 (uid,u['phone'],u['name'],username,region,cars[j],stamp,u['accepted'],u['offer'])).lastrowid
-    card(group,f'🎁 #{n:04}  ·  {region}',f"""<b>Haydovchi</b>
-👤 {u['name']}
-📞 <code>{escape(u['phone'])}</code>
+    if busy(uid,u['phone'],region): return send(uid,'Bu hududda arizangiz hali tekshiruvda.',HOME)
+    if limited(uid,u['phone'],region): return send(uid,'Bu hududda bonus limitiga yetdingiz.',HOME)
+    n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer,tag,synced) VALUES(?,?,?,?,?,?,?,?,?,?,1)',
+        (uid,enc(u['phone']),enc(u['name']),enc(user.get('username','')),region,cars[j],now(),u['accepted'],u['offer'],phone_tag(u['phone']))).lastrowid
+    db.execute('update apps set revision=? where id=?',(secrets.randbits(40)+1,n))
+    log(uid,'created',n)
+    send(uid,f'📥 #{n:04} saqlandi. Operatorga yuborilmoqda.',HOME)
+    review(app(n))
 
-🚘 {cars[j]}
-📄 Oferta bilan tanishgan • {u['accepted']}
-🆔 <code>{uid}</code>  ·  @{escape(username or '—')}
-📅 {stamp}\n\n⏳ <b>Ko‘rib chiqilmoqda</b>""",buttons(('✅ Tasdiqlash',f'yes:{n}'),('❌ Rad etish',f'no:{n}')))
-    card(uid,f'✅ Ariza yuborildi  •  #{n:04}',f'📍 {region.title()}  ·  {cars[j]}\n\n⏳ Operator javobini kuting. Natijani «📋 Arizalarim» orqali ham ko‘rishingiz mumkin.')
+CONFIRM='✅ Arizani yuborish'
+EDIT='✏️ Ismni tuzatish'
+CANCEL='❌ Bekor qilish'
+def preview(u,i,j):
+    db.execute('update users set state=? where uid=?',(f'check{i}{j}',u['uid']))
+    card(u['uid'],'📋 Ma’lumotlarni tekshiring',f"👤 {escape(u['name'])}\n📞 {escape(u['phone'])}\n📍 {regions[i].title()}\n🚘 {cars[j]}",
+         keyboard([CONFIRM],[EDIT,BACK],[CANCEL]))
+
+def cancel(uid,n):
+    a=app(n)
+    if not a or a['uid']!=uid or a['status']!='pending': return send(uid,'Ariza allaqachon ko‘rib chiqilgan.',HOME)
+    db.execute("update apps set status='cancelled',version=version+1 where id=?",(n,))
+    db.execute("delete from jobs where aid=?",(n,))
+    if a['msg']:
+        queue('editMessageText',chat_id=group,message_id=a['msg'],text=f'#{n:04} · Haydovchi bekor qildi.',reply_markup={'inline_keyboard':[]})
+    log(uid,'cancelled',n)
+    send(uid,f'#{n:04} bekor qilindi.',HOME)
+
+rates=defaultdict(deque)
+def throttle(uid):
+    stamp=time.monotonic()
+    hits=rates[uid]
+    while hits and hits[0]<stamp-5: hits.popleft()
+    if len(hits)>=20: return True
+    hits.append(stamp)
+    return False
 
 def handle(update):
     q=update.get('callback_query',{})
@@ -249,12 +468,13 @@ def handle(update):
     uid=user['id']
     data=q.get('data','')
     if q: queue('answerCallbackQuery',callback_query_id=q['id'])
-    if data.startswith(('yes:','no:')): return decide(q,uid,data)
+    if re.fullmatch(r'(yes|no):[0-9]{1,18}(:[0-9]{1,18})?',data): return decide(q,uid,data)
     if m['chat']['type']!='private': return
     t='' if q else m.get('text','').strip()
-    for label in [BONUS,STATUS,CONTACT,BACK,READ,ACCEPT,STOP,*CITIES,*VEHICLES]:
+    for label in [BONUS,STATUS,CONTACT,BACK,READ,ACCEPT,STOP,CONFIRM,EDIT,CANCEL,*CITIES,*VEHICLES]:
         if t==label.partition(' ')[2]: t=label
     if uid==admin:
+        if t in ('/sticker','/nosticker'): log(uid,t)
         if t=='/sticker':
             sticker=m.get('reply_to_message',{}).get('sticker',{})
             if sticker.get('type')=='regular':
@@ -264,14 +484,12 @@ def handle(update):
         if t=='/nosticker':
             put('welcome_sticker','')
             return send(uid,'Stiker o‘chirildi.')
-        if t.startswith('/') and t!='/start': return panel(uid,t)
-        if data=='broadcast' and get('draft'):
-            for row in db.execute('SELECT uid FROM users WHERE accepted IS NOT NULL'):
-                send(row[0],get('draft'))
-            put('draft','')
-            return send(uid,'Xabar navbatga qo‘shildi.')
+        if t.startswith('/') and t not in ('/start','/edit'): return panel(uid,t)
+        if data.startswith(('adm:','ask:','do:','post:')): return admin_action(data)
+    if data.startswith('cancel:') and data[7:].isdigit(): return cancel(uid,int(data[7:]))
+    if uid!=admin and not q and throttle(uid): return
     db.execute("INSERT OR IGNORE INTO users(uid,state) VALUES(?,'phone')",(uid,))
-    u=db.execute('SELECT * FROM users WHERE uid=?',(uid,)).fetchone()
+    u=record(db.execute('SELECT * FROM users WHERE uid=?',(uid,)).fetchone())
     def state(s): db.execute('UPDATE users SET state=? WHERE uid=?',(s,uid))
     if t=='/start' and get('welcome_sticker'):
         queue('sendSticker',chat_id=uid,sticker=get('welcome_sticker'))
@@ -280,12 +498,18 @@ def handle(update):
         if c.get('user_id')!=uid:
             return card(uid,'🚕 WB HUMO BONUS','👋 Assalomu alaykum!\n\n<b>📱 1/3  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
                         keyboard([{'text':'📱 Telefon raqamni yuborish','style':'success','request_contact':True}]))
-        db.execute('UPDATE users SET phone=? WHERE uid=?',('+'+c['phone_number'].lstrip('+'),uid))
+        db.execute('UPDATE users SET phone=? WHERE uid=?',(enc('+'+c['phone_number'].lstrip('+')),uid))
         return card(uid,'👤 2/3  •  Ism va familiya','Ism va familiyangizni yozing.\nMasalan, <i>Ali Karimov</i>',{'remove_keyboard':True})
-    if not u['name']:
-        if not 3<=len(t)<=80 or len(t.split())<2 or not all(x.isalpha() or x in " -‘’'ʻ`" for x in t):
+    if not u['name'] or u['state']=='edit':
+        if t in (BACK,'/start') and u['name'] and u['accepted']:
+            state('menu')
+            return menu(uid)
+        if t in (BONUS,STATUS,CONTACT,READ,ACCEPT,STOP,CONFIRM,EDIT,CANCEL,BACK) or not 3<=len(t)<=80 or len(t.split())<2 or any(sum(c.isalpha() for c in part)<2 for part in t.split()) or not all(x.isalpha() or x in " -‘’'ʻ`" for x in t):
             return send(uid,'Ism va familiyangizni yozing. Masalan, Ali Karimov')
-        db.execute('UPDATE users SET name=? WHERE uid=?',(t,uid))
+        db.execute('UPDATE users SET name=? WHERE uid=?',(enc(t),uid))
+        if u['accepted']:
+            state('menu')
+            return menu(uid)
         return offer(uid)
     if not q:
         actions={BONUS:'bonus',STOP:'stop',BACK:'bonus' if u['state'] in ('r0','r1') else 'menu'}
@@ -297,13 +521,23 @@ def handle(update):
             data=u['state']+str(VEHICLES.index(t))
         else:
             data=actions.get(t,'')
-    if data=='stop':
+    if data=='stop' and not u['accepted']:
         db.execute('UPDATE users SET accepted=NULL,state=NULL WHERE uid=?',(uid,))
         return send(uid,'Ariza yuborilmadi. Qaytish uchun /start',{'remove_keyboard':True})
     if not u['accepted']:
         if data!='accept:'+str(get('version',1)): return offer(uid)
+        log(uid,'offer',json.dumps([get('version',1),get('offer')]))
         db.execute("UPDATE users SET accepted=?,offer=?,state='menu' WHERE uid=?",(now(),get('offer'),uid))
         return menu(uid)
+    if t==EDIT or t=='/edit':
+        state('edit')
+        return send(uid,'Ism va familiyangizni kiriting. Keyin hududni qayta tanlang.',keyboard([BACK]))
+    if (u['state'] or '').startswith('check'):
+        if t==CONFIRM:
+            state('menu')
+            if get('paused'): return send(uid,'Qabul to‘xtatilgan.',HOME)
+            return apply(u,user,int(u['state'][-2]),int(u['state'][-1]))
+        if t==BACK: data='bonus'
     if t in (STATUS,CONTACT,READ):
         state('menu')
         if t==STATUS: return history(uid)
@@ -319,65 +553,200 @@ def handle(update):
         return card(uid,'🚘 Bonus olish  •  2/2',f'📍 {regions[int(data[1])].title()}\n\nAvtomobilingiz turini tanlang.',keyboard(VEHICLES,[BACK]))
     if data in ('r00','r01','r10','r11') and u['state']==data[:2]:
         state('menu')
-        return apply(u,user,int(data[1]),int(data[2]))
+        return preview(u,int(data[1]),int(data[2]))
     state('menu')
     menu(uid)
 
-client=None
-def sync(a):
-    global client
-    if client is None:
-        import gspread
-        client=gspread.service_account(filename=os.environ['GOOGLE_APPLICATION_CREDENTIALS'],
-            scopes=['https://www.googleapis.com/auth/spreadsheets']).open_by_key(sheet)
-    ws=client.worksheet(a['region'])
-    key=f"#{a['id']:04}"
-    if key not in ws.col_values(1):
-        ws.append_row([key,*a['created'].split(),a['name'],a['phone'],a['region'],a['car'],
-                       str(a['uid']),a['username'],a['accepted'],a['operator'],a['decided']],value_input_option='RAW')
-    with db: db.execute('UPDATE apps SET synced=1 WHERE id=?',(a['id'],))
+
+class Sheet:
+    def __init__(self,region):
+        self.region=region
+        self.ws=None
+        self.index={}
+        self.next_scan=0
+
+    def connect(self):
+        if self.ws is None:
+            import gspread
+            api=gspread.service_account(filename=os.environ['GOOGLE_APPLICATION_CREDENTIALS'],
+                scopes=['https://www.googleapis.com/auth/spreadsheets'])
+            api.set_timeout((5,20))
+            self.ws=api.open_by_key(sheet).worksheet(self.region)
+        if time.time()>=self.next_scan:
+            ids=self.ws.col_values(1)
+            if not ids or ids[0]!='Ariza №': raise ValueError('Header')
+            self.index=defaultdict(list)
+            for pos,key in enumerate(ids[1:],2):
+                if key: self.index[key].append(pos)
+            self.next_scan=time.time()+600
+
+    def batch(self,items):
+        try:
+            self.connect()
+            missing=[]
+            results={}
+            for a in items:
+                try:
+                    key=f"#{a['id']:04}"
+                    row=[key,*a['created'].split(),a['name'],a['phone'],a['region'],a['car'],
+                         str(a['uid']),a['username'],a['accepted'],a['operator'],a['decided']]
+                    positions=self.index.get(key,[])
+                    if len(positions)>1: raise ValueError('Duplicate')
+                    if positions:
+                        pos=positions[0]
+                        old=self.ws.row_values(pos)
+                        if old[:10]!=row[:10]: raise ValueError('Collision')
+                        if a['status']!='approved':
+                            self.ws.batch_clear([f'A{pos}:L{pos}'])
+                            self.index.pop(key,None)
+                        elif old[10:12]!=row[10:12]:
+                            self.ws.update(range_name=f'K{pos}:L{pos}',values=[row[10:12]],raw=True)
+                    elif a['status']=='approved':
+                        missing.append(row)
+                    results[a['id']]=True
+                except ValueError:
+                    results[a['id']]=False
+            if missing:
+                reply=self.ws.append_rows(missing,value_input_option='RAW',table_range='A1:L')
+                rng=reply['updates']['updatedRange'].split('!')[-1]
+                start=int(re.search(r'\d+',rng)[0])
+                for i,row in enumerate(missing): self.index[row[0]]=[start+i]
+            if not all(results.values()): self.next_scan=0
+            return results
+        except Exception:
+            self.ws=None
+            self.next_scan=0
+            raise
+
+def sheets_worker(region):
+    # The main loop exclusively owns SQLite. Each worker owns one Sheets client.
+    return Sheet(region)
+
+def complete(items,result):
+    with db:
+        for a in items:
+            ok=result.get(a['id'],False)
+            db.execute('update apps set synced=?,due=? where id=? and version=?',
+                       (int(ok),time.time()+(86400 if ok else 300),a['id'],a['version']))
+            if not ok:
+                alert('sheet'+a['region'],f"{a['region']} · #{a['id']:04} jadvalga yozilmadi. Ulanish, ruxsat va ariza raqamini tekshiring.")
 
 def flush():
-    for job in db.execute("SELECT * FROM jobs WHERE retry<=? ORDER BY method!='answerCallbackQuery',id LIMIT 12",(time.time(),)).fetchall():
+    jobs=db.execute("SELECT * FROM jobs WHERE retry<=? ORDER BY priority,id LIMIT 12",(time.time(),)).fetchall()
+    sent_news=0
+    jobs.sort(key=lambda j: (0 if j['priority']==0 else 2 if j['priority']==5 else 1,j['id']))
+    for job in jobs:
+        if job['priority']==5:
+            if sent_news>=3: break
+            sent_news+=1
+        data=json.loads(dec(job['payload']))
         try:
-            deliver(job['method'],json.loads(job['payload']))
+            result=deliver(job['method'],data)
         except Exception as e:
+            code=getattr(e,'code',0)
+            delay=min(600,5*2**min(job['attempt'],7))
+            if code==429:
+                try: delay=max(1,int(json.load(e)['parameters']['retry_after']))
+                except Exception: delay=30
             logging.warning('Telegram job %s: %s',job['id'],type(e).__name__)
-            if not isinstance(e,HTTPError) or e.code not in (400,403) or json.loads(job['payload']).get('chat_id')==group and job['method']=='sendMessage':
-                with db: db.execute('UPDATE jobs SET retry=? WHERE id=?',(time.time()+30,job['id']))
-                continue
-        with db: db.execute('DELETE FROM jobs WHERE id=?',(job['id'],))
+            with db:
+                if job['aid']:
+                    alert('group',f"#{job['aid']:04} guruhga yetkazilmadi. Bot ruxsatlarini tekshiring. Qayta urinaman.")
+                if job['method']=='answerCallbackQuery' or (code in (400,403) and not job['aid']):
+                    if job['method']=='editMessageText':
+                        alert('edit','Operator xabarini yangilab bo‘lmadi. /history orqali tekshiring.')
+                    db.execute('delete from jobs where id=?',(job['id'],))
+                else:
+                    db.execute('update jobs set retry=?,attempt=attempt+1 where id=?',(time.time()+delay,job['id']))
+            if code==429: break
+            continue
+        with db:
+            if job['aid']:
+                a=app(job['aid'])
+                if a and a['status']=='pending':
+                    db.execute('update apps set msg=? where id=?',(result['message_id'],a['id']))
+                    if not a['msg']:
+                        send(a['uid'],f"✅ #{a['id']:04} operatorlar guruhiga yuborildi. Natijani «📋 Arizalarim» orqali tekshiring.",HOME)
+            db.execute('delete from jobs where id=?',(job['id'],))
 
-def backup():
-    path=root/('backup-'+now()[:10]+'.sqlite')
-    if path.exists(): return
+def backup(force=False):
+    path=root/('backup-'+now()[:10]+'.fernet')
+    if path.exists() and not force: return
+    db.commit()
+    blob=cipher.encrypt(db.serialize())
+    check=sqlite3.connect(':memory:')
+    try:
+        check.deserialize(cipher.decrypt(blob))
+        if check.execute('pragma integrity_check').fetchone()[0]!='ok': raise ValueError('Backup')
+    finally: check.close()
     tmp=path.with_suffix('.tmp')
-    dest=sqlite3.connect(tmp)
-    try: db.backup(dest)
-    finally: dest.close()
+    tmp.write_bytes(blob)
     tmp.replace(path)
-    for old in sorted(root.glob('backup-*.sqlite'))[:-7]: old.unlink()
+    for old in sorted(root.glob('backup-*.fernet'))[:-7]: old.unlink()
+
+def offsite(path):
+    dest=Path(os.environ['BACKUP_MOUNT'])
+    if not dest.is_mount(): raise RuntimeError('Backup mount missing')
+    tmp=dest/('humobonus-'+path.name+'.tmp')
+    shutil.copyfile(path,tmp)
+    tmp.replace(dest/('humobonus-'+path.name))
+
+def maintenance():
+    with db:
+        rows=db.execute("""select id,region from apps where status='pending'
+            and created<=datetime(?, '-30 minutes') and remind<? order by id limit 15""",(now(),time.time())).fetchall()
+        if rows:
+            send(admin,'⏳ 30 daqiqadan oshgan arizalar\n'+'\n'.join(f'#{n:04} · {r}' for n,r in rows))
+            db.executemany('update apps set remind=? where id=?',[(time.time()+3600,r[0]) for r in rows])
+    try:
+        force=get('backup_requested')
+        backup(force)
+        if force:
+            with db:
+                put('backup_requested',0)
+                send(admin,'✅ Mahalliy shifrlangan zaxira tekshirildi.')
+    except Exception as ex:
+        with db: alert('backup','Zaxira yaratilmadi: '+type(ex).__name__)
 
 def run():
-    import fcntl
-    lock=open(root/'poll.lock','a')
-    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if telegram('getMe')['username'].lower()!='wbhumobonus_bot':
         raise RuntimeError('Unexpected Telegram bot')
-    refresh_icons()
-    retry=0
+    workers={r:sheets_worker(r) for r in regions}
+    pool=ThreadPoolExecutor(max_workers=4)
+    refresh=pool.submit(refresh_icons)
+    tasks={}
+    maintenance_at=0
+    remote=None
+    remote_at=0
+    next_check={r:0 for r in regions}
     while True:
         try:
+            if refresh and refresh.done():
+                refresh=None
+                with db: put('icon_cache',json.dumps(icons))
+            if time.time()>=maintenance_at:
+                maintenance_at=time.time()+60
+                maintenance()
+            if remote and remote.done():
+                if remote.exception():
+                    with db: alert('remote','Tashqi zaxira yozilmadi.')
+                remote=None
+            if os.getenv('BACKUP_MOUNT') and not remote and time.time()>=remote_at:
+                remote_at=time.time()+3600
+                remote=pool.submit(offsite,root/('backup-'+now()[:10]+'.fernet'))
+            for region,worker in workers.items():
+                if region in tasks:
+                    items,future=tasks[region]
+                    if not future.done(): continue
+                    complete(items,{} if future.exception() else future.result())
+                    del tasks[region]
+                items=[record(a) for a in db.execute("select * from apps where region=? and synced=0 and due<=? order by due,id limit 10",(region,time.time()))]
+                if not items and time.time()>=next_check[region]:
+                    next_check[region]=time.time()+5
+                    items=[record(a) for a in db.execute("select * from apps where region=? and status='approved' and synced=1 and due<=? order by due,id limit 1",(region,time.time()))]
+                if items: tasks[region]=(items,pool.submit(worker.batch,items))
             flush()
-            backup()
-            if time.time()>=retry:
-                a=db.execute("SELECT * FROM apps WHERE status='approved' AND synced=0 ORDER BY id LIMIT 1").fetchone()
-                if a:
-                    try: sync(a)
-                    except Exception as e:
-                        logging.warning('Sheets retry: %s',type(e).__name__)
-                        retry=time.time()+30
-            for update in telegram('getUpdates',offset=get('offset',0),timeout=2,allowed_updates=['message','callback_query']):
+            for update in telegram('getUpdates',offset=get('offset',0),timeout=1,allowed_updates=['message','callback_query']):
                 with db:
                     handle(update)
                     put('offset',update['update_id']+1)
