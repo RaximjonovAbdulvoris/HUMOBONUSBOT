@@ -13,7 +13,23 @@ with tempfile.TemporaryDirectory() as tmp:
     msg('/start')
     event(contact={'phone_number':'998000000000','user_id':3})
     msg('Ali Karimov')
-    event('accept:1')
+    def last():
+        return json.loads(b.db.execute("select payload from jobs where method='sendMessage' order by id desc").fetchone()[0])
+    assert last()['reply_markup']['keyboard'][0][0]['text']==b.ACCEPT
+    msg(b.ACCEPT)
+    assert last()['reply_markup']==b.HOME
+    msg(b.CONTACT)
+    assert '78 113' in last()['text']
+    msg(b.READ)
+    assert 'href=' in last()['text']
+    msg(b.BONUS)
+    msg(b.CITIES[1])
+    msg(b.BACK)
+    msg(b.CITIES[0])
+    msg(b.VEHICLES[0])
+    assert last()['reply_markup']==b.HOME
+    msg(b.STATUS)
+    assert '#0001' in last()['text'] and 'Toshkent' in last()['text']
     def apply(i):
         for d in ['bonus','r'+i,'r'+i+i]: event(d)
     apply('0')
