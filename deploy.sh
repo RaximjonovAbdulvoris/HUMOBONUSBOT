@@ -7,7 +7,7 @@ test -d /run/systemd/system || { echo "systemd kerak"; exit 1; }
 app=/opt/humobonusbot
 cfg=/etc/humobonusbot
 unit=/etc/systemd/system/humobonusbot.service
-rev=63d9720ef66d888977239aac72078236abcab380
+rev=f58311f6fac3bc25588ba2732d3b25a63ddee1e0
 if [[ -e $unit || -e $app || -e /var/lib/humobonusbot ]] || id humobonusbot &>/dev/null; then
   echo "Mavjud o‘rnatma topildi. O‘zgartirilmadi."; exit 1
 fi
@@ -63,7 +63,7 @@ try:
     book=client.open_by_key(b.sheet)
     for region in b.regions:
         stage=region+' ustunlari'
-        if book.worksheet(region).row_values(1)!=['Ariza №','Sana','Vaqt','Ism-familiya','Telefon','Hudud','Avtomobil','Telegram ID','Username','Oferta bilan tanishdi','Operator','Tasdiq vaqti']: raise ValueError()
+        if book.worksheet(region).row_values(1)!=['Ariza №','Sana','Vaqt','Ism-familiya','Telefon','Hudud','Avtomobil','Telegram ID','Username','Oferta bilan tanishdi','Operator','Tasdiq vaqti','Davlat raqami']: raise ValueError()
     book.worksheet('STATISTIKA')
 except Exception as e:
     sys.exit(stage+' — tekshiring: '+type(e).__name__)
