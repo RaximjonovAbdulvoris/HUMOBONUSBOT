@@ -105,6 +105,9 @@ with db:
         db.execute("insert or replace into settings values('keycheck',?)",(enc('ok'),))
         db.execute("update settings set v='' where k='draft'")
         db.execute("insert or replace into settings values('vacuum',1)")
+    for table in ('apps','users'):
+        if 'plate' not in columns(table):
+            db.execute('ALTER TABLE '+table+' ADD COLUMN plate BLOB')
     if dec(get('keycheck'))!='ok': raise RuntimeError('Key mismatch')
     db.execute('CREATE INDEX IF NOT EXISTS ix_check ON apps(region,status,synced,due)')
     db.execute('CREATE INDEX IF NOT EXISTS ix_due ON apps(synced,due)')
@@ -142,7 +145,7 @@ def details(n):
         keys.append(('↩️ Qayta tekshirish','reopen'))
     if a['status']=='pending':
         keys.append(('📨 Guruhga qayta yuborish','resend'))
-    send(admin,f"#{n:04} · {a['region']} · {a['car']}\n{a['name']} · {a['phone']}\n{a['status']} · {a['operator'] or '—'}\nTo‘langan vaqt: {a['paid'] or '—'}",
+    send(admin,f"#{n:04} · {a['region']} · {a['car']} · {a['plate'] or '—'}\n{a['name']} · {a['phone']}\n{a['status']} · {a['operator'] or '—'}\nTo‘langan vaqt: {a['paid'] or '—'}",
          buttons(*[(t,f"ask:{k}:{n}:{a['version']}") for t,k in keys]) if keys else None)
 
 def review(a):
@@ -152,6 +155,7 @@ def review(a):
 👤 {escape(a['name'])}
 📞 <code>{escape(a['phone'])}</code>
 🚘 {a['car']}
+🔢 Davlat raqami: <code>{a['plate'] or '—'}</code>
 📄 Oferta bilan tanishgan · {a['accepted']}
 🆔 <code>{a['uid']}</code> · @{escape(a['username'] or '—')}
 📅 {a['created']}
@@ -307,7 +311,7 @@ def card(uid,title,body,kb=HOME):
 
 def menu(uid):
     card(uid,'🚕 WB HUMO BONUS',
-         '🎁 <b>Bonusga ariza yuboring</b>\nHudud va avtomobil turini tanlash kifoya.\n\n'
+         '🎁 <b>Bonusga ariza yuboring</b>\nDavlat raqami, hudud va avtomobil turini tanlash kifoya.\n\n'
          '📋 <b>Arizalarim</b> — arizangiz holatini tekshiring.\n'
          '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.\n✏️ Ismni tuzatish — /edit')
 
@@ -320,11 +324,17 @@ def offer(uid,preview=False):
          'Arizangizni operatorlar tekshiradi. Tasdiqlangan ariza ma’lumotlari Google Sheets jadvalida saqlanadi.'
          +('' if preview else '\n\nO‘qib chiqqach, pastdagi tugmani bosing.'),
          HOME if preview else keyboard([ACCEPT],[STOP]))
+    voice=get('offer_voice')
+    if voice:
+        job=db.execute('select id,payload from jobs where id=last_insert_rowid()').fetchone()
+        payload=json.loads(dec(job['payload']))
+        payload['_offer_voice']=voice
+        db.execute('update jobs set payload=? where id=?',(enc(json.dumps(payload)),job['id']))
 
 def history(uid):
     labels={'cancelled':'Bekor qilindi','pending':'⏳ Ko‘rib chiqilmoqda','approved':'✅ Tasdiqlandi','rejected':'❌ Qabul qilinmadi'}
     rows=db.execute('SELECT * FROM apps WHERE uid=? ORDER BY id DESC LIMIT 5',(uid,))
-    parts=[f"<b>#{a['id']:04} · {a['region'].title()} · {a['car']}</b>\n{a['created'][:16]}  •  {'💳 To‘lov qayd etildi' if a['paid'] else labels[a['status']]}" for a in rows]
+    parts=[f"<b>#{a['id']:04} · {a['region'].title()} · {a['car']} · {a['plate'] or '—'}</b>\n{a['created'][:16]}  •  {'💳 To‘lov qayd etildi' if a['paid'] else labels[a['status']]}" for a in rows]
     card(uid,'📋 Oxirgi arizalarim','\n\n'.join(parts) or 'Hozircha arizangiz yo‘q. Boshlash uchun «🎁 Bonus olish»ni bosing.')
 
     pending=db.execute("select id from apps where uid=? and status='pending'",(uid,)).fetchall()
@@ -385,7 +395,7 @@ Operatorlar: {', '.join(ops) or 'faqat admin'}
 /offer https://...
 /toshkent +998XXXXXXXXX
 /namangan +998XXXXXXXXX
-/news xabar""",admin_keys())
+/voice · /novoice\n/news xabar""",admin_keys())
 
 def decide(q,uid,data):
     m=q['message']
@@ -421,13 +431,23 @@ def limited(uid,phone,region,exclude=0):
     if not fmt: return len(times)>=int(limit)
     return any(datetime.fromisoformat(s).strftime(fmt)==datetime.fromisoformat(now()).strftime(fmt) for s in times)
 
+def plate_prompt(uid):
+    db.execute("update users set state='plate',plate=NULL where uid=?",(uid,))
+    card(uid,'🚘 Bonus olish  •  1/3','Avtomobilingiz davlat raqamini kiriting.\n\nMasalan, <b>01 A 123 BC</b> yoki <b>01 123 ABC</b>.',keyboard([BACK]))
+
+def normalize_plate(text):
+    clean=re.sub(r'[\s-]+','',text.upper())
+    if re.fullmatch(r'[0-9]{2}(?:[A-Z][0-9]{3}[A-Z]{2}|[0-9]{3}[A-Z]{3})',clean):
+        return clean
+
 def apply(u,user,i,j):
+    if not u['plate']: return plate_prompt(u['uid'])
     uid=u['uid']
     region=regions[i]
     if busy(uid,u['phone'],region): return send(uid,'Bu hududda arizangiz hali tekshiruvda.',HOME)
     if limited(uid,u['phone'],region): return send(uid,'Bu hududda bonus limitiga yetdingiz.',HOME)
-    n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer,tag,synced) VALUES(?,?,?,?,?,?,?,?,?,?,1)',
-        (uid,enc(u['phone']),enc(u['name']),enc(user.get('username','')),region,cars[j],now(),u['accepted'],u['offer'],phone_tag(u['phone']))).lastrowid
+    n=db.execute('INSERT INTO apps(uid,phone,name,username,region,car,created,accepted,offer,tag,plate,synced) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+        (uid,enc(u['phone']),enc(u['name']),enc(user.get('username','')),region,cars[j],now(),u['accepted'],u['offer'],phone_tag(u['phone']),enc(u['plate']))).lastrowid
     db.execute('update apps set revision=? where id=?',(secrets.randbits(40)+1,n))
     log(uid,'created',n)
     send(uid,f'📥 #{n:04} saqlandi. Operatorga yuborilmoqda.',HOME)
@@ -437,9 +457,10 @@ CONFIRM='✅ Arizani yuborish'
 EDIT='✏️ Ismni tuzatish'
 CANCEL='❌ Bekor qilish'
 def preview(u,i,j):
+    if not u['plate']: return plate_prompt(u['uid'])
     db.execute('update users set state=? where uid=?',(f'check{i}{j}',u['uid']))
-    card(u['uid'],'📋 Ma’lumotlarni tekshiring',f"👤 {escape(u['name'])}\n📞 {escape(u['phone'])}\n📍 {regions[i].title()}\n🚘 {cars[j]}",
-         keyboard([CONFIRM],[EDIT,BACK],[CANCEL]))
+    card(u['uid'],'📋 Ma’lumotlarni tekshiring',f"👤 {escape(u['name'])}\n📞 {escape(u['phone'])}\n📍 {regions[i].title()}\n🚘 {cars[j]}\n🔢 <b>{u['plate']}</b>",
+         keyboard([CONFIRM],['🔢 Raqamni tuzatish'],[EDIT,BACK],[CANCEL]))
 
 def cancel(uid,n):
     a=app(n)
@@ -475,6 +496,17 @@ def handle(update):
         if t==label.partition(' ')[2]: t=label
     if uid==admin:
         if t in ('/sticker','/nosticker'): log(uid,t)
+        if t.split('@')[0] == '/voice':
+            voice=m.get('reply_to_message',{}).get('voice',{})
+            if not voice.get('file_id'):
+                return send(uid,'Ovozli xabar yuboring va unga javoban /voice yozing.')
+            put('offer_voice',voice['file_id'])
+            log(uid,'offer_voice_set')
+            return send(uid,'✅ Ovozli xabar saqlandi. «📄 Ommaviy oferta» orqali tekshiring.')
+        if t=='/novoice':
+            put('offer_voice','')
+            log(uid,'offer_voice_removed')
+            return send(uid,'Oferta uchun ovozli xabar o‘chirildi.')
         if t=='/sticker':
             sticker=m.get('reply_to_message',{}).get('sticker',{})
             if sticker.get('type')=='regular':
@@ -525,10 +557,13 @@ def handle(update):
         db.execute('UPDATE users SET accepted=NULL,state=NULL WHERE uid=?',(uid,))
         return send(uid,'Ariza yuborilmadi. Qaytish uchun /start',{'remove_keyboard':True})
     if not u['accepted']:
+        if not q and t!='/start' and t!=ACCEPT and u['state']=='offer:'+str(get('version',1)):
+            return send(uid,'Davom etish uchun oferta tugmasini bosing.',keyboard([ACCEPT],[STOP]))
         if data!='accept:'+str(get('version',1)): return offer(uid)
         log(uid,'offer',json.dumps([get('version',1),get('offer')]))
         db.execute("UPDATE users SET accepted=?,offer=?,state='menu' WHERE uid=?",(now(),get('offer'),uid))
         return menu(uid)
+    if t in ('🔢 Raqamni tuzatish','Raqamni tuzatish'): return plate_prompt(uid)
     if t==EDIT or t=='/edit':
         state('edit')
         return send(uid,'Ism va familiyangizni kiriting. Keyin hududni qayta tanlang.',keyboard([BACK]))
@@ -545,12 +580,21 @@ def handle(update):
         return card(uid,'📞 HUMO Taxi bilan bog‘lanish','\n\n'.join(f"<b>📍 {r.title()}</b>\n{escape(get(r))}" for r in regions))
     if get('paused') and data.startswith(('bonus','r')):
         return send(uid,'Arizalar qabuli vaqtincha to‘xtatilgan.',HOME)
+    if data=='bonus' and t!=BACK:
+        return plate_prompt(uid)
+    if u['state']=='plate' and t not in (BACK,CANCEL,'/start') and not q:
+        if get('paused'): return send(uid,'Qabul vaqtincha to‘xtatilgan.',HOME)
+        plate=normalize_plate(t)
+        if not plate: return send(uid,'Raqamni tekshiring. Masalan, 01A123BC yoki 01123ABC.',keyboard([BACK]))
+        db.execute('update users set plate=? where uid=?',(enc(plate),uid))
+        data='bonus'
+    if t==BACK and u['state']=='region': return plate_prompt(uid)
     if data=='bonus':
         state('region')
-        return card(uid,'🎁 Bonus olish  •  1/2','📍 Qaysi hududda ishlaysiz?',keyboard(CITIES,[BACK]))
+        return card(uid,'🎁 Bonus olish  •  2/3','📍 Qaysi hududda ishlaysiz?',keyboard(CITIES,[BACK]))
     if data in ('r0','r1') and u['state']=='region':
         state(data)
-        return card(uid,'🚘 Bonus olish  •  2/2',f'📍 {regions[int(data[1])].title()}\n\nAvtomobilingiz turini tanlang.',keyboard(VEHICLES,[BACK]))
+        return card(uid,'🚘 Bonus olish  •  3/3',f'📍 {regions[int(data[1])].title()}\n\nAvtomobilingiz turini tanlang.',keyboard(VEHICLES,[BACK]))
     if data in ('r00','r01','r10','r11') and u['state']==data[:2]:
         state('menu')
         return preview(u,int(data[1]),int(data[2]))
@@ -589,25 +633,25 @@ class Sheet:
                 try:
                     key=f"#{a['id']:04}"
                     row=[key,*a['created'].split(),a['name'],a['phone'],a['region'],a['car'],
-                         str(a['uid']),a['username'],a['accepted'],a['operator'],a['decided']]
+                         str(a['uid']),a['username'],a['accepted'],a['operator'],a['decided'],a['plate'] or '']
                     positions=self.index.get(key,[])
                     if len(positions)>1: raise ValueError('Duplicate')
                     if positions:
                         pos=positions[0]
                         old=self.ws.row_values(pos)
-                        if old[:10]!=row[:10]: raise ValueError('Collision')
+                        if old[:10]!=row[:10] or (len(old)>12 and old[12] and old[12]!=row[12]): raise ValueError('Collision')
                         if a['status']!='approved':
-                            self.ws.batch_clear([f'A{pos}:L{pos}'])
+                            self.ws.batch_clear([f'A{pos}:M{pos}'])
                             self.index.pop(key,None)
-                        elif old[10:12]!=row[10:12]:
-                            self.ws.update(range_name=f'K{pos}:L{pos}',values=[row[10:12]],raw=True)
+                        elif old[10:12]!=row[10:12] or (row[12] and len(old)<13):
+                            self.ws.update(range_name=f'K{pos}:M{pos}',values=[row[10:13]],raw=True)
                     elif a['status']=='approved':
                         missing.append(row)
                     results[a['id']]=True
                 except ValueError:
                     results[a['id']]=False
             if missing:
-                reply=self.ws.append_rows(missing,value_input_option='RAW',table_range='A1:L')
+                reply=self.ws.append_rows(missing,value_input_option='RAW',table_range='A1:M')
                 rng=reply['updates']['updatedRange'].split('!')[-1]
                 start=int(re.search(r'\d+',rng)[0])
                 for i,row in enumerate(missing): self.index[row[0]]=[start+i]
@@ -640,6 +684,7 @@ def flush():
             if sent_news>=3: break
             sent_news+=1
         data=json.loads(dec(job['payload']))
+        voice=data.pop('_offer_voice',None)
         try:
             result=deliver(job['method'],data)
         except Exception as e:
@@ -653,6 +698,8 @@ def flush():
                 if job['aid']:
                     alert('group',f"#{job['aid']:04} guruhga yetkazilmadi. Bot ruxsatlarini tekshiring. Qayta urinaman.")
                 if job['method']=='answerCallbackQuery' or (code in (400,403) and not job['aid']):
+                    if job['method']=='sendVoice' and code==400:
+                        alert('voice','Ovozli xabar yuborilmadi. /voice orqali qayta ulang.')
                     if job['method']=='editMessageText':
                         alert('edit','Operator xabarini yangilab bo‘lmadi. /history orqali tekshiring.')
                     db.execute('delete from jobs where id=?',(job['id'],))
@@ -661,6 +708,8 @@ def flush():
             if code==429: break
             continue
         with db:
+            if voice:
+                queue('sendVoice',priority=1,chat_id=data['chat_id'],voice=voice)
             if job['aid']:
                 a=app(job['aid'])
                 if a and a['status']=='pending':
