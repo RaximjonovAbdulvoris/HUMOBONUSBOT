@@ -16,14 +16,17 @@ with tempfile.TemporaryDirectory() as tmp:
     msg('Ali Karimov')
     def last():
         return json.loads(b.dec(b.db.execute("select payload from jobs where method='sendMessage' order by id desc").fetchone()[0]))
-    assert last()['reply_markup']['keyboard'][0][0]['text']==b.ACCEPT
-    msg(b.ACCEPT)
     assert last()['reply_markup']==b.HOME
     msg(b.CONTACT)
-    assert '78 113' in last()['text']
+    assert '78 113' in last()['text'] and 'Namangan' not in last()['text']
+    assert 'Toshkent' not in last()['text'] and 'https://t.me/wb_taxi_Humo' in last()['text']
     msg(b.READ)
     assert 'href=' in last()['text']
     msg(b.BONUS)
+    assert last()['reply_markup']['keyboard'][0][0]['text']==b.ACCEPT
+    msg('01A123BC')
+    assert 'tasdiqlang' in last()['text']
+    msg(b.ACCEPT)
     msg('x')
     assert 'tekshiring' in last()['text']
     msg('01 a 123 bc')
@@ -45,6 +48,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert '#0001' in str(last()['reply_markup'])
     def apply(i):
         event('bonus')
+        assert 'Oferta matnini' in last()['text']
+        msg(b.ACCEPT)
         msg('01 123 ABC')
         for d in ['r'+i,'r'+i+i]: event(d)
         b.rates.clear()
@@ -89,6 +94,11 @@ with tempfile.TemporaryDirectory() as tmp:
     button=styled['reply_markup']['keyboard'][0][0]
     assert button['icon_custom_emoji_id']=='123'
     msg(button['text'])
+    assert 'Oferta matnini' in last()['text']
+    msg(b.STOP)
+    assert last()['reply_markup']==b.HOME
+    msg(b.BONUS)
+    msg(b.ACCEPT)
     assert 'davlat raqamini' in last()['text']
     b.telegram=Mock(side_effect=[b.HTTPError('x',400,'bad',{},None),True])
     b.deliver('sendMessage',raw)
