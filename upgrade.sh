@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 cd /
-rev=63d9720ef66d888977239aac72078236abcab380
+rev=f58311f6fac3bc25588ba2732d3b25a63ddee1e0
 app=/opt/humobonusbot
 cfg=/etc/humobonusbot
 state=/var/lib/humobonusbot
