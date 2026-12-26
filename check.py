@@ -24,18 +24,24 @@ with tempfile.TemporaryDirectory() as tmp:
     msg(b.READ)
     assert 'href=' in last()['text']
     msg(b.BONUS)
+    msg('x')
+    assert 'tekshiring' in last()['text']
+    msg('01 a 123 bc')
     msg(b.CITIES[1])
     msg(b.BACK)
     msg(b.CITIES[0])
     msg(b.VEHICLES[0])
     assert b.app(1) is None
     msg(b.CONFIRM)
-    assert b.app(1)['status']=='pending'
+    assert b.app(1)['status']=='pending' and b.app(1)['plate']=='01A123BC'
+    assert '01A123BC' in b.dec(b.db.execute('select payload from jobs where aid=1').fetchone()[0])
     b.rates.clear()
     msg(b.STATUS)
     assert '#0001' in str(last()['reply_markup'])
     def apply(i):
-        for d in ['bonus','r'+i,'r'+i+i]: event(d)
+        event('bonus')
+        msg('01 123 ABC')
+        for d in ['r'+i,'r'+i+i]: event(d)
         b.rates.clear()
         msg(b.CONFIRM)
     apply('0')
@@ -56,6 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
     x=b.app(1)
     assert worker.batch([x])=={1:True}
     row=ws.append_rows.call_args.args[0][0]
+    assert row[12]=='01A123BC'
     ws.row_values.return_value=row
     assert worker.batch([x])=={1:True} and ws.append_rows.call_count==1
     ws.row_values.return_value=['#0001','foreign']
@@ -74,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
     button=styled['reply_markup']['keyboard'][0][0]
     assert button['icon_custom_emoji_id']=='123'
     msg(button['text'])
-    assert 'hudud' in last()['text']
+    assert 'davlat raqamini' in last()['text']
     b.telegram=Mock(side_effect=[b.HTTPError('x',400,'bad',{},None),True])
     b.deliver('sendMessage',raw)
     assert b.telegram.call_count==2 and b.telegram.call_args.kwargs==raw
@@ -108,4 +115,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not b.db.execute('select 1 from jobs where priority=5').fetchone()
     b.backup(True)
     assert b.db.execute('pragma integrity_check').fetchone()[0]=='ok'
+    nam=b.Sheet('NAMANGAN')
+    nam.ws=Mock()
+    nam.ws.col_values.return_value=['Ariza №']
+    nam.ws.append_rows.return_value={'updates':{'updatedRange':'NAMANGAN!A2:M2'}}
+    event('yes:3:'+str(b.app(3)['revision']),1,-2)
+    assert b.app(3)['region']=='NAMANGAN'
+    assert nam.batch([b.app(3)])=={3:True}
+    assert nam.ws.append_rows.call_args.args[0][0][12]=='01123ABC'
+    b.db.execute('delete from jobs')
+    b.handle({'message':{'chat':{'id':1,'type':'private'},'from':{'id':1},'text':'/voice','reply_to_message':{'voice':{'file_id':'sample'}}}})
+    b.db.execute('delete from jobs')
+    b.offer(5)
+    b.telegram=Mock(return_value={'message_id':10})
+    b.flush()
+    b.flush()
+    assert [c.args[0] for c in b.telegram.call_args_list]==['sendMessage','sendVoice']
+    assert b.telegram.call_args.kwargs['voice']=='sample'
     print('OK')
