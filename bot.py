@@ -148,19 +148,31 @@ def details(n):
     send(admin,f"#{n:04} · {a['region']} · {a['car']} · {a['plate'] or '—'}\n{a['name']} · {a['phone']}\n{a['status']} · {a['operator'] or '—'}\nTo‘langan vaqt: {a['paid'] or '—'}",
          buttons(*[(t,f"ask:{k}:{n}:{a['version']}") for t,k in keys]) if keys else None)
 
-def review(a):
-    n=a['id']
-    suffix=f":{a['revision']}" if a['revision'] else ''
-    card(group,f"🎁 #{n:04} · {a['region']}",f"""<b>Haydovchi</b>
+def copy_controls(a, controls=None):
+    rows = []
+    for icon, value in [('📞', a['phone']), ('🚘', a['plate'])]:
+        if value:
+            rows.append([{'text': f'{icon} {value}', 'copy_text': {'text': value}}])
+    if controls:
+        rows.extend(controls['inline_keyboard'])
+    return {'inline_keyboard': rows}
+
+
+def driver_body(a):
+    return f"""<b>Haydovchi</b>
 👤 {escape(a['name'])}
 📞 <code>{escape(a['phone'])}</code>
 🚘 {a['car']}
 🔢 Davlat raqami: <code>{a['plate'] or '—'}</code>
 📄 Oferta bilan tanishgan · {a['accepted']}
 🆔 <code>{a['uid']}</code> · @{escape(a['username'] or '—')}
-📅 {a['created']}
+📅 {a['created']}"""
 
-⏳ <b>Ko‘rib chiqilmoqda</b>""",buttons(('✅ Tasdiqlash',f'yes:{n}'+suffix),('❌ Rad etish',f'no:{n}'+suffix)))
+
+def review(a):
+    n=a['id']
+    suffix=f":{a['revision']}" if a['revision'] else ''
+    card(group,f"🎁 #{n:04} · {a['region']}",driver_body(a)+'\n\n⏳ <b>Ko‘rib chiqilmoqda</b>',copy_controls(a,buttons(('✅ Tasdiqlash',f'yes:{n}'+suffix),('❌ Rad etish',f'no:{n}'+suffix))))
     db.execute('update jobs set priority=1,aid=? where id=last_insert_rowid()',(n,))
 
 def admin_action(data):
@@ -414,7 +426,7 @@ def decide(q,uid,data):
     ok=status=='approved'
     label='✅ Tasdiqlandi' if ok else '❌ Rad etildi'
     queue('editMessageText',chat_id=group,message_id=m['message_id'],
-          text=escape(m['text'].removesuffix('⏳ Ko‘rib chiqilmoqda'))+'\n<b>'+label+'</b> • '+escape(op)+' • '+stamp,parse_mode='HTML',reply_markup={'inline_keyboard':[]})
+          text=f"<b>🎁 #{int(num):04} · {current['region']}</b>\n\n"+driver_body(current)+'\n'+'\n<b>'+label+'</b> • '+escape(op)+' • '+stamp,parse_mode='HTML',reply_markup=copy_controls(current))
     card(a['uid'],'🎉 Arizangiz tasdiqlandi!' if ok else '❌ Arizangiz qabul qilinmadi',
          f"<b>#{int(num):04}  ·  {a['region'].title()}</b>  ·  {a['car']}\n\n"+
          ('HUMO Taxi bilan hamkorligingiz uchun rahmat!' if ok else
@@ -459,7 +471,7 @@ CANCEL='❌ Bekor qilish'
 def preview(u,i,j):
     if not u['plate']: return plate_prompt(u['uid'])
     db.execute('update users set state=? where uid=?',(f'check{i}{j}',u['uid']))
-    card(u['uid'],'📋 Ma’lumotlarni tekshiring',f"👤 {escape(u['name'])}\n📞 {escape(u['phone'])}\n📍 {regions[i].title()}\n🚘 {cars[j]}\n🔢 <b>{u['plate']}</b>",
+    card(u['uid'],'📋 Ma’lumotlarni tekshiring',f"👤 {escape(u['name'])}\n📞 <code>{escape(u['phone'])}</code>\n📍 {regions[i].title()}\n🚘 {cars[j]}\n🔢 <code>{u['plate']}</code>",
          keyboard([CONFIRM],['🔢 Raqamni tuzatish'],[EDIT,BACK],[CANCEL]))
 
 def cancel(uid,n):
