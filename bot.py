@@ -300,7 +300,7 @@ def send(uid,text,keyboard=None):
 
 BONUS='🎁 Bonus olish'
 STATUS='📋 Arizalarim'
-CONTACT='📞 Bog‘lanish'
+CONTACT='📞 HUMO bilan bog‘lanish'
 BACK='⬅️ Orqaga'
 READ='📄 Ommaviy oferta'
 ACCEPT='✅ Oferta bilan tanishdim'
@@ -325,13 +325,13 @@ def menu(uid):
     card(uid,'🚕 WB HUMO BONUS',
          '🎁 <b>Bonusga ariza yuboring</b>\nDavlat raqami, hudud va avtomobil turini tanlash kifoya.\n\n'
          '📋 <b>Arizalarim</b> — arizangiz holatini tekshiring.\n'
-         '📞 <b>Bog‘lanish</b> — hududingiz raqamini toping.\n✏️ Ismni tuzatish — /edit')
+         '📞 <b>HUMO bilan bog‘lanish</b> — telefon va Telegram.\n✏️ Ismni tuzatish — /edit')
 
 def offer(uid,preview=False):
     link=escape(get('offer'),quote=True)
     if not preview:
         db.execute('UPDATE users SET state=? WHERE uid=?',('offer:'+str(get('version',1)),uid))
-    card(uid,'📄 Ommaviy oferta' if preview else '📄 3/3  •  Ommaviy oferta',
+    card(uid,'📄 Ommaviy oferta' if preview else '📄 Bonus olish  •  Ommaviy oferta',
          f'<a href="{link}">Oferta matnini ochish ↗</a>\n\n'
          'Arizangizni operatorlar tekshiradi. Tasdiqlangan ariza ma’lumotlari Google Sheets jadvalida saqlanadi.'
          +('' if preview else '\n\nO‘qib chiqqach, pastdagi tugmani bosing.'),
@@ -504,6 +504,7 @@ def handle(update):
     if re.fullmatch(r'(yes|no):[0-9]{1,18}(:[0-9]{1,18})?',data): return decide(q,uid,data)
     if m['chat']['type']!='private': return
     t='' if q else m.get('text','').strip()
+    if t in ('📞 Bog‘lanish','Bog‘lanish'): t=CONTACT
     for label in [BONUS,STATUS,CONTACT,BACK,READ,ACCEPT,STOP,CONFIRM,EDIT,CANCEL,*CITIES,*VEHICLES]:
         if t==label.partition(' ')[2]: t=label
     if uid==admin:
@@ -540,21 +541,19 @@ def handle(update):
     if not u['phone']:
         c=m.get('contact',{})
         if c.get('user_id')!=uid:
-            return card(uid,'🚕 WB HUMO BONUS','👋 Assalomu alaykum!\n\n<b>📱 1/3  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
+            return card(uid,'🚕 WB HUMO BONUS','👋 Assalomu alaykum!\n\n<b>📱 1/2  •  Telefon raqami</b>\nRo‘yxatdan o‘tish uchun o‘z raqamingizni yuboring.',
                         keyboard([{'text':'📱 Telefon raqamni yuborish','style':'success','request_contact':True}]))
         db.execute('UPDATE users SET phone=? WHERE uid=?',(enc('+'+c['phone_number'].lstrip('+')),uid))
-        return card(uid,'👤 2/3  •  Ism va familiya','Ism va familiyangizni yozing.\nMasalan, <i>Ali Karimov</i>',{'remove_keyboard':True})
+        return card(uid,'👤 2/2  •  Ism va familiya','Ism va familiyangizni yozing.\nMasalan, <i>Ali Karimov</i>',{'remove_keyboard':True})
     if not u['name'] or u['state']=='edit':
-        if t in (BACK,'/start') and u['name'] and u['accepted']:
+        if t in (BACK,'/start') and u['name']:
             state('menu')
             return menu(uid)
         if t in (BONUS,STATUS,CONTACT,READ,ACCEPT,STOP,CONFIRM,EDIT,CANCEL,BACK) or not 3<=len(t)<=80 or len(t.split())<2 or any(sum(c.isalpha() for c in part)<2 for part in t.split()) or not all(x.isalpha() or x in " -‘’'ʻ`" for x in t):
             return send(uid,'Ism va familiyangizni yozing. Masalan, Ali Karimov')
         db.execute('UPDATE users SET name=? WHERE uid=?',(enc(t),uid))
-        if u['accepted']:
-            state('menu')
-            return menu(uid)
-        return offer(uid)
+        state('menu')
+        return menu(uid)
     if not q:
         actions={BONUS:'bonus',STOP:'stop',BACK:'bonus' if u['state'] in ('r0','r1') else 'menu'}
         if u['state']=='offer:'+str(get('version',1)):
@@ -565,35 +564,44 @@ def handle(update):
             data=u['state']+str(VEHICLES.index(t))
         else:
             data=actions.get(t,'')
-    if data=='stop' and not u['accepted']:
-        db.execute('UPDATE users SET accepted=NULL,state=NULL WHERE uid=?',(uid,))
-        return send(uid,'Ariza yuborilmadi. Qaytish uchun /start',{'remove_keyboard':True})
-    if not u['accepted']:
-        if not q and t!='/start' and t!=ACCEPT and u['state']=='offer:'+str(get('version',1)):
-            return send(uid,'Davom etish uchun oferta tugmasini bosing.',keyboard([ACCEPT],[STOP]))
-        if data!='accept:'+str(get('version',1)): return offer(uid)
-        log(uid,'offer',json.dumps([get('version',1),get('offer')]))
-        db.execute("UPDATE users SET accepted=?,offer=?,state='menu' WHERE uid=?",(now(),get('offer'),uid))
+    if t in (STATUS,CONTACT,READ):
+        state('menu')
+        if t==STATUS: return history(uid)
+        if t==READ: return offer(uid,True)
+        return card(uid,'📞 HUMO bilan bog‘lanish',
+                    f"Telefon: <b>{escape(get('TOSHKENT'))}</b>\n"
+                    'Telegram admini: <a href="https://t.me/wb_taxi_Humo">@wb_taxi_Humo</a>')
+    if t=='/start' or data=='stop':
+        state('menu')
         return menu(uid)
-    if t in ('🔢 Raqamni tuzatish','Raqamni tuzatish'): return plate_prompt(uid)
+    if data=='bonus' and t!=BACK:
+        if get('paused'): return send(uid,'Arizalar qabuli vaqtincha to‘xtatilgan.',HOME)
+        return offer(uid)
+    version=str(get('version',1))
+    if (u['state'] or '').startswith('offer:'):
+        if u['state']!='offer:'+version: return offer(uid)
+        if data!='accept:'+version:
+            return send(uid,'Davom etish uchun ofertani tasdiqlang.',keyboard([ACCEPT],[STOP]))
+        if get('paused'):
+            state('menu')
+            return send(uid,'Qabul vaqtincha to‘xtatilgan.',HOME)
+        log(uid,'offer',json.dumps([version,get('offer')]))
+        db.execute("UPDATE users SET accepted=?,offer=? WHERE uid=?",(now(),get('offer'),uid))
+        return plate_prompt(uid)
+    if t in ('🔢 Raqamni tuzatish','Raqamni tuzatish') and (u['state'] or '').startswith('check') and u['accepted']:
+        return plate_prompt(uid)
     if t==EDIT or t=='/edit':
         state('edit')
         return send(uid,'Ism va familiyangizni kiriting. Keyin hududni qayta tanlang.',keyboard([BACK]))
+    if not u['accepted'] and u['state']!='menu': return offer(uid)
     if (u['state'] or '').startswith('check'):
         if t==CONFIRM:
             state('menu')
             if get('paused'): return send(uid,'Qabul to‘xtatilgan.',HOME)
             return apply(u,user,int(u['state'][-2]),int(u['state'][-1]))
         if t==BACK: data='bonus'
-    if t in (STATUS,CONTACT,READ):
-        state('menu')
-        if t==STATUS: return history(uid)
-        if t==READ: return offer(uid,True)
-        return card(uid,'📞 HUMO Taxi bilan bog‘lanish','\n\n'.join(f"<b>📍 {r.title()}</b>\n{escape(get(r))}" for r in regions))
     if get('paused') and data.startswith(('bonus','r')):
         return send(uid,'Arizalar qabuli vaqtincha to‘xtatilgan.',HOME)
-    if data=='bonus' and t!=BACK:
-        return plate_prompt(uid)
     if u['state']=='plate' and t not in (BACK,CANCEL,'/start') and not q:
         if get('paused'): return send(uid,'Qabul vaqtincha to‘xtatilgan.',HOME)
         plate=normalize_plate(t)
