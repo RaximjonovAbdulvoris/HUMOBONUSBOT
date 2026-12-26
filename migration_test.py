@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,method,payload,retry DEFA
     with b.db:
         b.decide({'message':{'chat':{'id':-2},'message_id':5,'text':'old'},'from':{'id':8}},8,'yes:87')
     assert b.app(87)['status']=='approved' and b.db.execute('select count(*) from jobs where aid=87').fetchone()[0]==0
+    assert b.app(87)['plate'] is None
+    b.db.execute("update users set plate=? where uid=3",(b.enc('01A123BC'),))
     b.apply(b.record(b.db.execute('select * from users').fetchone()),{},1,1)
     assert b.app(88)['region']=='NAMANGAN'
     print('Migration OK')
