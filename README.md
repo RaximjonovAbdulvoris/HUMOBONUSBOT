@@ -2,6 +2,8 @@
 
 Existing Contabo V1 systemd installation: run upgrade.sh as root. Do not overwrite bot.py alone. Fresh setup only: deploy.sh. Python 3.11+ with SQLite serialize/deserialize, venv, systemd, curl and flock. Both scripts pin the reviewed application commit. Test first with python check.py and python migration_test.py. Simulated Telegram errors are expected.
 
+Existing V2: run install_plate.sh as root. Requires a matching previous release and M1 = Davlat raqami in each regional sheet. The driver enters a plate before selecting a region. Old applications keep blank plates. Admin sends a voice note in private chat and replies to it with /voice. Use /novoice to detach. The bot sends the voice note after successful offer delivery, including manual offer views.
+
 ## Update and recovery
 
 Upgrade stages a dedicated Python environment before stopping V1. It locks the upgrade, copies the old DB after stopping, checks database integrity, counts and settings, tests the bot identity and makes an encrypted V2 snapshot. Staging failures restart V1. Service drop-in /etc/systemd/system/humobonusbot.service.d/v2.conf selects V2. Check systemctl status humobonusbot and journalctl -u humobonusbot. Do not overwrite a live V2 database or run two instances.
@@ -16,7 +18,7 @@ Offline recovery: python restore.py /path/to/bonus.key /path/to/backup-YYYY-MM-D
 
 ## Controls
 
-/admin opens controls. /find #0001 or /find +998XXXXXXXXX shows review and payment actions. A payment mark only records an external payment. Unpaid decisions can be reopened. Reopening an approval clears A:L of its matching Sheets row after identity checks. Do not sort or edit bot-owned rows while syncing. A collision triggers an alert and retry, not an overwrite. Approved rows are rechecked periodically; the sheet is not a payment ledger. /audit and /ops show recent activity and operator counts. /backup requests a checked local snapshot within a minute. /edit changes the driver's name for future requests. /sticker as a reply to a normal sticker sets the greeting; /nosticker disables it. Custom emoji use Telegram packs with standard fallback.
+/admin opens controls. /find #0001 or /find +998XXXXXXXXX shows review and payment actions. A payment mark only records an external payment. Unpaid decisions can be reopened. Reopening an approval clears A:M of its matching Sheets row after identity checks. Do not sort or edit bot-owned rows while syncing. A collision triggers an alert and retry, not an overwrite. Approved rows are rechecked periodically; the sheet is not a payment ledger. /audit and /ops show recent activity and operator counts. /backup requests a checked local snapshot within a minute. /edit changes the driver's name for future requests. /sticker as a reply to a normal sticker sets the greeting; /nosticker disables it. Custom emoji use Telegram packs with standard fallback.
 
 Set environment variables in the service manager, outside the repository:
 - BOT_TOKEN for @wbhumobonus_bot (no active webhook)
@@ -26,7 +28,7 @@ Set environment variables in the service manager, outside the repository:
 - DATA_DIR (absolute private writable directory)
 
 Enable Sheets API and share the spreadsheet with the service account email as Editor.
-Use TOSHKENT and NAMANGAN tabs with headers in A:L: number, date, time, name, phone, region, vehicle, Telegram ID, username, offer acknowledgement, operator, decision timestamp.
+Use TOSHKENT and NAMANGAN tabs with headers in A:L: number, date, time, name, phone, region, vehicle, Telegram ID, username, offer acknowledgement, operator, decision timestamp, vehicle plate.
 Keep application numbers unique and leave column A intact. STATISTIKA reads column G.
 Add the bot to the common operator group with permission to send messages.
 Run `.venv/bin/python bot.py`. Check /admin in private chat and grant individual operators access using /add followed by their numeric ID.
