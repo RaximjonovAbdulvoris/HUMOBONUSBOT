@@ -17,10 +17,13 @@ py="$dir/env/bin/python"
 tmp=$(mktemp -d /root/humobonus-plate-XXXXXXXX)
 cd "$tmp"
 for f in bot.py check.py migration_test.py; do
-  curl -fsSL --retry 2 "https://raw.githubusercontent.com/RaximjonovAbdulvoris/HUMOBONUSBOT/f58311f6fac3bc25588ba2732d3b25a63ddee1e0/$f" -o "$f"
+  curl -fsSL --retry 2 "https://raw.githubusercontent.com/RaximjonovAbdulvoris/HUMOBONUSBOT/250993168270b6ea94be35fbaba08819d65920db/$f" -o "$f"
 done
 if cmp -s bot.py "$dir/bot.py"; then echo 'Yangilangan'; exit 0; fi
-echo "75813c5f02c7d34e855398f7b1e46fce6ae1c0aaf21337a3b292d26cdd40a495  $dir/bot.py" | sha256sum -c - || { echo 'Versiya farq qiladi. Bot o‘zgartirilmadi.'; exit 1; }
+case "$(sha256sum "$dir/bot.py" | cut -d' ' -f1)" in
+  82ac960bdddbde43d75ca5a9fde364d2946e61c576c543ec1fd94cb5a5231238|75813c5f02c7d34e855398f7b1e46fce6ae1c0aaf21337a3b292d26cdd40a495) ;;
+  *) echo 'Versiya farq qiladi. Bot o‘zgartirilmadi.'; exit 1;;
+esac
 "$py" check.py
 "$py" migration_test.py
 cp -p "$dir/bot.py" old.py
@@ -58,4 +61,4 @@ sleep 6
 systemctl is-active "$svc"
 test "$pid" = "$(systemctl show "$svc" -p MainPID --value)"
 trap - EXIT
-echo 'HUMO BONUS: davlat raqami va /voice tayyor'
+echo 'HUMO BONUS: nusxalash tugmalari tayyor'
