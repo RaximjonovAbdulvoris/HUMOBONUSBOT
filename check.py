@@ -35,6 +35,11 @@ with tempfile.TemporaryDirectory() as tmp:
     msg(b.CONFIRM)
     assert b.app(1)['status']=='pending' and b.app(1)['plate']=='01A123BC'
     assert '01A123BC' in b.dec(b.db.execute('select payload from jobs where aid=1').fetchone()[0])
+    expected=['+998000000000','01A123BC']
+    def copies(payload):
+        return [k['copy_text']['text'] for row in payload['reply_markup']['inline_keyboard'] for k in row if 'copy_text' in k]
+    pending=json.loads(b.dec(b.db.execute('select payload from jobs where aid=1').fetchone()[0]))
+    assert copies(pending)==expected
     b.rates.clear()
     msg(b.STATUS)
     assert '#0001' in str(last()['reply_markup'])
@@ -50,6 +55,9 @@ with tempfile.TemporaryDirectory() as tmp:
     event('yes:1:'+str(b.app(1)['revision']),9,-2)
     assert b.db.execute("select count(*) from apps where status='pending'").fetchone()[0]==2
     event('yes:1:'+str(b.app(1)['revision']),1,-2)
+    edited=json.loads(b.dec(b.db.execute("select payload from jobs where method='editMessageText'").fetchone()[0]))
+    assert copies(edited)==expected and 'callback_data' not in str(edited)
+    assert '<code>01A123BC</code>' in edited['text']
     event('no:1:'+str(b.app(1)['revision']),1,-2)
     event('no:2:'+str(b.app(2)['revision']),1,-2)
     a,c=b.db.execute('select * from apps order by id').fetchall()
